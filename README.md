@@ -1,6 +1,4 @@
 # 需求預測服務平台（Demand Forecast Platform）
-![Uploading image.png…]()
-
 
 上傳銷售資料 CSV，取得未來 N 天的預測值與 80% 預測區間。後端以 FastAPI 撰寫，用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
 
@@ -17,8 +15,6 @@
 - 相同的資料與天數會直接回傳 Redis 快取，不重新計算
 
 ## 系統架構
-
-![架構圖](docs/architecture.png)
 
 ```
 瀏覽器 ──> 前端（Nginx） ──> API（FastAPI）──┬──> Redis（快取）
