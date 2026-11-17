@@ -19,7 +19,8 @@ FORECASTS = "forecasts"
 @lru_cache
 def get_client() -> MongoClient:
     # serverSelectionTimeoutMS：連不上時 3 秒就報錯，不要讓請求卡 30 秒（預設值）
-    return MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=3000)
+    # tz_aware：讀回來的時間帶 UTC 時區，前端才能正確換算成台灣時間
+    return MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=3000, tz_aware=True)
 
 
 def get_db() -> Database:

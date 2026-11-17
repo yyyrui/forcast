@@ -4,12 +4,13 @@ import uuid
 from datetime import UTC, datetime
 
 import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pymongo import DESCENDING
 from pymongo.database import Database
 
 from app.cache import ForecastCache, get_cache
 from app.db import DATASETS, FORECASTS, get_db
-from app.schemas import ForecastOut, ForecastRequest
+from app.schemas import ForecastOut, ForecastRequest, ForecastSummary
 from app.services import model
 
 router = APIRouter(tags=["forecasts"])
@@ -77,3 +78,19 @@ def create_forecast(
     )
     cache.set(req.dataset_id, req.horizon, out.model_dump_json())
     return out
+
+
+@router.get("/forecasts", response_model=list[ForecastSummary])
+def list_forecasts(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Database = Depends(get_db),
+) -> list[ForecastSummary]:
+    """列出過去的預測紀錄，最新的在前面。"""
+    # projection：只取列表需要的欄位，不把整串預測值從資料庫搬出來
+    cursor = (
+        db[FORECASTS]
+        .find({}, {"dataset_id": 1, "filename": 1, "horizon": 1, "model": 1, "created_at": 1})
+        .sort("created_at", DESCENDING)
+        .limit(limit)
+    )
+    return [ForecastSummary(forecast_id=doc["_id"], **doc) for doc in cursor]

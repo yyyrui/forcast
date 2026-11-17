@@ -39,6 +39,17 @@ class ForecastPoint(BaseModel):
     upper: float
 
 
+class ForecastSummary(BaseModel):
+    """預測紀錄列表用，不含完整數列，回傳比較小。"""
+
+    forecast_id: str
+    dataset_id: str
+    filename: str
+    horizon: int
+    model: str
+    created_at: datetime
+
+
 class ForecastOut(BaseModel):
     forecast_id: str
     dataset_id: str
