@@ -2,11 +2,15 @@
 
 from fastapi import FastAPI
 
+from app.routers import datasets
+
 app = FastAPI(
     title="Demand Forecast Platform",
     description="上傳銷售資料 CSV，取得未來 N 天的預測值與 80% 預測區間。",
     version="0.1.0",
 )
+
+app.include_router(datasets.router)
 
 
 @app.get("/health", tags=["system"])
