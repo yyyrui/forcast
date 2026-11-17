@@ -128,8 +128,13 @@ function drawChart(result) {
   const labels = result.points.map((p) => fmtUTC(p.timestamp));
   const values = result.points.map((p) => p.value);
   const expected = result.points.map((p) => p.expected);
-  // 只有異常點有值，其他填 null → Chart.js 只畫出異常點
-  const anomalies = result.points.map((p) => (p.is_anomaly ? p.value : null));
+  // 只標出「屬於事件」的異常點；零星的單點超標已被偵測器當成雜訊濾掉，畫出來反而誤導
+  // 其他位置填 null → Chart.js 只畫出這些點
+  const windows = result.incidents.map((i) => [Date.parse(i.start), Date.parse(i.end)]);
+  const inIncident = (ts) => windows.some(([a, b]) => ts >= a && ts <= b);
+  const anomalies = result.points.map((p) =>
+    p.is_anomaly && inIncident(Date.parse(p.timestamp)) ? p.value : null,
+  );
 
   if (chart) chart.destroy();
   chart = new Chart($("chart"), {

@@ -74,6 +74,36 @@ def _season_period(step: pd.Timedelta, n: int) -> int | None:
     return period if period >= 2 and n >= MIN_CYCLES * period else None
 
 
+def _fit_expected(y: pd.Series, period: int | None) -> pd.Series:
+    """估計「正常該有的值」。"""
+    if period is None:
+        # 資料太短：退回用滾動中位數當「正常值」
+        return y.rolling(window=min(25, len(y)), center=True, min_periods=1).median()
+    # robust=True：估計趨勢與季節性時降低離群值的權重，異常不會被「學進」正常模式
+    # *_jump：LOESS 每隔幾個點才實際計算、中間用內插，速度快約 20 倍，結果幾乎不變
+    jump = max(1, period // 20)
+    fit = STL(
+        y,
+        period=period,
+        seasonal=STL_SEASONAL,
+        robust=True,
+        seasonal_jump=jump,
+        trend_jump=jump,
+        low_pass_jump=jump,
+    ).fit()
+    return fit.trend + fit.seasonal
+
+
+def _robust_score(resid: pd.Series) -> pd.Series:
+    """robust z-score：用中位數與 MAD（中位數絕對離差）取代平均與標準差，
+    不會被異常值本身拉偏。1.4826 讓常態分布下 MAD 換算成標準差。"""
+    center = float(np.median(resid))
+    scale = 1.4826 * float(np.median(np.abs(resid - center)))
+    if scale == 0:
+        scale = float(resid.std()) or 1.0
+    return (resid - center) / scale
+
+
 def detect(
     history: pd.DataFrame,
     threshold: float = DEFAULT_THRESHOLD,
@@ -96,32 +126,16 @@ def detect(
     )
 
     period = _season_period(step, len(y))
-    if period is not None:
-        # robust=True：估計趨勢與季節性時降低離群值的權重，異常不會被「學進」正常模式
-        # *_jump：LOESS 每隔幾個點才實際計算、中間用內插，速度快約 20 倍，結果幾乎不變
-        jump = max(1, period // 20)
-        fit = STL(
-            y,
-            period=period,
-            seasonal=STL_SEASONAL,
-            robust=True,
-            seasonal_jump=jump,
-            trend_jump=jump,
-            low_pass_jump=jump,
-        ).fit()
-        expected = fit.trend + fit.seasonal
-    else:
-        # 資料太短：退回用滾動中位數當「正常值」
-        expected = y.rolling(window=min(25, len(y)), center=True, min_periods=1).median()
-    resid = y - expected
+    expected = _fit_expected(y, period)
+    score = _robust_score(y - expected)
 
-    # robust z-score：用中位數與 MAD（中位數絕對離差）取代平均與標準差
-    # 1.4826 讓常態分布下 MAD 換算成標準差
-    center = float(np.median(resid))
-    scale = 1.4826 * float(np.median(np.abs(resid - center)))
-    if scale == 0:
-        scale = float(resid.std()) or 1.0
-    score = (resid - center) / scale
+    # 第二輪：把第一輪找到的異常點挖掉（用前後內插補上）再估一次「正常值」。
+    # 實測只做一輪時，10-06 06:00 的 900ms 尖峰會滲進季節性，讓每一天 06:00 的正常值都被墊高。
+    first_pass = score.abs() > threshold
+    if period is not None and first_pass.any():
+        cleaned = y.mask(first_pass).interpolate(method="linear").bfill().ffill()
+        expected = _fit_expected(cleaned, period)
+        score = _robust_score(y - expected)
 
     points = pd.DataFrame(
         {
