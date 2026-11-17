@@ -1,44 +1,68 @@
-# 需求預測服務平台（Demand Forecast Platform）
+# AIOps 事件調查平台（AIOps Incident Investigator）
 
-上傳銷售資料 CSV，取得未來 N 天的預測值與 80% 預測區間。後端以 FastAPI 撰寫，用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
+監控指標出現異常時，由 AI agent 自動查詢同時段的其他指標、錯誤 log 與部署紀錄，寫出一份「可能原因、證據、建議處理」的事件報告，取代工程師半夜爬 log 的第一輪調查。
 
-> TODO：應用確定後，用一兩句話改寫上面的描述（這個服務幫誰解決什麼問題）。
+後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，背景任務透過 Redis 佇列交給 worker 執行。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
+
+> 這個專案一開始是需求預測服務（ETS 預測 + 80% 區間），之後重構成 AIOps。因為模型、API、基礎設施從一開始就分開，重構時只換掉偵測與調查的部分，Docker、MongoDB、部署方式都沿用。過程見 Git 紀錄。
 
 ---
 
 ## 功能
 
-- 上傳 CSV（兩欄：`date`、`value`），系統檢查格式後存入資料庫
-- 指定預測天數，取得預測值與 80% 預測區間
-- 前端以折線圖顯示歷史資料、預測線與區間陰影
-- 查詢過去的預測紀錄
-- 相同的資料與天數會直接回傳 Redis 快取，不重新計算
+- 上傳指標 CSV（`timestamp`、`value`），或一鍵載入內建的模擬監控資料
+- 統計方法偵測異常，圖上標出異常點與「正常該有的值」
+- 每個異常事件自動交給 AI agent 調查，前端即時顯示調查狀態
+- agent 的報告包含：摘要、可能原因、證據（具體時間與數值）、建議處理、信心程度，以及它呼叫了哪些工具
+- 同一個事件的報告存在 Redis，重新上傳同樣的資料不會重複呼叫 LLM
+- 沒有 API key 時自動改用 mock LLM，照樣能跑完整個流程
+
+## 設計原則：偵測交給統計，agent 只負責調查
+
+| | 統計方法 | LLM agent |
+| --- | --- | --- |
+| 負責 | 判斷「是不是異常」 | 找出「為什麼異常」 |
+| 原因 | 結果可重現、門檻說得清楚、速度快、不花錢 | 擅長把多個線索（指標、log、部署）串起來，寫成人看得懂的報告 |
+| 不讓另一方做的理由 | 統計方法無法讀 log、理解部署說明 | LLM 判斷異常不穩定，也講不出依據 |
 
 ## 系統架構
 
 ```
-瀏覽器 ──> 前端（Nginx） ──> API（FastAPI）──┬──> Redis（快取）
-                                            └──> MongoDB（資料集與預測紀錄）
+瀏覽器 ──> 前端（Nginx） ──> API（FastAPI）──┬──> MongoDB（資料集、事件、報告）
+                                             └──> Redis（調查佇列、報告快取）
+                                                     │
+                                  worker ◄───────────┘  取出任務
+                                    │
+                                    ├──> agent ──> Claude API（tool use）
+                                    │      └──> 工具：查指標、搜尋 log、查部署紀錄
+                                    └──> 報告寫回 MongoDB
 
 GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
               （lint、測試、掃描）  （image）   （ArgoCD 自動同步，選做）
 ```
 
-一次預測請求的流程：
+一次偵測與調查的流程：
 
-1. 前端把請求送到 `/api/forecast`，Nginx 轉給 API
-2. API 用「資料集 ID + 天數」查 Redis，有快取就直接回傳
-3. 沒有快取時，從 MongoDB 讀資料、用模型計算，結果寫回 MongoDB 與 Redis
+1. 前端送出 `POST /api/detections`，Nginx 轉給 API
+2. API 從 MongoDB 讀資料，用 STL + robust z-score 偵測異常（約 1 秒，同步完成）
+3. 每個事件寫進 MongoDB（狀態 `queued`），事件 ID 丟進 Redis 佇列，API 立刻回應
+4. worker 從佇列取出事件，先查 Redis 有沒有同一事件的報告；沒有就啟動 agent
+5. agent 呼叫 Claude，Claude 決定要查哪些工具；我們執行工具、把結果送回去，直到它呼叫 `submit_report`
+6. 報告寫回 MongoDB 與 Redis，前端輪詢 `GET /api/incidents` 看到狀態變成「完成」
+
+為什麼要佇列：agent 呼叫 LLM 一次要幾秒到幾十秒，一次偵測可能有好幾個事件，不能讓 API 卡著等。
 
 ## 技術選擇
 
 | 元件 | 技術 |
 | --- | --- |
 | 後端 API | FastAPI、Pydantic |
-| 模型 | statsmodels（ETS） |
+| 異常偵測 | statsmodels STL + robust z-score |
+| AI agent | Anthropic Python SDK（tool use，自己寫迴圈），預設模型 `claude-haiku-5-5` |
+| 背景任務 | Redis list 佇列 + worker（和 API 共用同一個 image） |
 | 前端 | HTML、JavaScript、Chart.js、Nginx |
 | 資料庫 | MongoDB |
-| 快取 | Redis |
+| 快取 / 佇列 | Redis |
 | 容器 | Docker、Docker Compose |
 | 部署 | Kubernetes（kind）、ArgoCD（選做） |
 | CI/CD | GitHub Actions、pytest、ruff、Trivy、GHCR |
@@ -46,55 +70,46 @@ GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
 ## 專案結構
 
 ```
-demand-forecast-platform/
-├── api/                        # 後端服務
+forcast/
+├── api/
 │   ├── app/
-│   │   ├── __init__.py
 │   │   ├── main.py             # FastAPI 入口，註冊路由與 /health
+│   │   ├── worker.py           # 背景 worker：從 Redis 取任務交給 agent
 │   │   ├── config.py           # 從環境變數讀取設定
 │   │   ├── db.py               # MongoDB 連線
-│   │   ├── cache.py            # Redis 連線與快取讀寫
+│   │   ├── cache.py            # Redis：調查佇列與報告快取
 │   │   ├── schemas.py          # API 輸入輸出格式（Pydantic）
 │   │   ├── routers/
-│   │   │   ├── __init__.py
-│   │   │   ├── datasets.py     # POST /datasets
-│   │   │   └── forecasts.py    # POST /forecast、GET /forecasts
-│   │   └── services/
-│   │       ├── __init__.py
-│   │       ├── csv_loader.py   # CSV 讀取與格式檢查
-│   │       └── model.py        # 預測模型（換應用時主要改這裡）
-│   ├── tests/
-│   │   ├── conftest.py         # 測試共用設定
-│   │   ├── test_model.py       # 模型輸出檢查
-│   │   └── test_api.py         # API 端點測試
+│   │   │   ├── datasets.py     # POST /datasets、範例資料
+│   │   │   ├── detections.py   # POST /detections：偵測並把事件排入佇列
+│   │   │   └── incidents.py    # 查詢事件與報告、重新調查
+│   │   ├── services/
+│   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
+│   │   │   └── detector.py     # 異常偵測（STL + robust z-score）
+│   │   └── agent/
+│   │       ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
+│   │       ├── tools.py        # 查指標、搜尋 log、查部署紀錄
+│   │       ├── prompts.py      # 系統提示詞
+│   │       └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
+│   ├── tests/                  # pytest：偵測器、CSV、agent 迴圈
 │   ├── requirements.txt
-│   ├── requirements-dev.txt    # pytest、ruff 等開發工具
-│   └── Dockerfile
+│   ├── requirements-dev.txt
+│   └── Dockerfile              # API 與 worker 共用
 ├── frontend/
 │   ├── index.html
-│   ├── app.js                  # 上傳、呼叫 API、畫圖
-│   ├── nginx.conf              # 靜態檔案 + 把 /api 轉給後端
+│   ├── app.js                  # 選資料、偵測、畫圖、輪詢報告
+│   ├── default.conf.template   # Nginx 設定範本（靜態檔 + 把 /api 轉給後端）
 │   └── Dockerfile
-├── k8s/
-│   ├── namespace.yaml
-│   ├── configmap.yaml          # 連線位址等設定
-│   ├── secret.example.yaml     # 密碼範本（真正的 secret 不進 Git）
-│   ├── api.yaml                # Deployment + Service
-│   ├── frontend.yaml
-│   ├── mongo.yaml              # Deployment + Service + PVC
-│   ├── redis.yaml
-│   └── argocd-app.yaml         # 選做
-├── .github/
-│   └── workflows/
-│       └── ci.yml              # lint → 測試 → 建 image → 掃描 → 推送
 ├── data/
-│   └── sample_sales.csv        # 範例資料
-├── docs/
-│   └── architecture.png
+│   ├── simulated/              # 模擬監控資料：4 個指標、app.log、deployments.json
+│   └── nab/                    # NAB 資料集（不進 Git，用腳本下載）
+├── scripts/
+│   ├── generate_simulated_data.py
+│   └── download_nab.py
+├── k8s/                        # 第 3 週
+├── .github/workflows/          # 第 2 週
 ├── docker-compose.yml
 ├── .env.example
-├── .gitignore
-├── ruff.toml
 └── README.md
 ```
 
@@ -109,80 +124,117 @@ cp .env.example .env
 docker compose up --build
 ```
 
-刪掉所有容器再重新啟動（`docker compose down` → `docker compose up`），之前上傳的資料集與預測紀錄仍會保留，因為 MongoDB 的資料放在具名 volume `mongo-data`。要連資料一起清掉用 `docker compose down -v`。
-
 - 前端：http://localhost:8080
 - API 文件（Swagger）：http://localhost:8000/docs
 
-上傳 `data/sample_sales.csv` 即可試用。
+在前端選 `latency_p95_ms` → 載入範例 → 開始偵測，幾秒後事件狀態變成「完成」，點「查看報告」。
 
-## 部署到 Kubernetes（kind）
+刪掉所有容器再重新啟動（`docker compose down` → `docker compose up`），資料仍會保留，因為 MongoDB 的資料放在具名 volume。要連資料一起清掉用 `docker compose down -v`。
 
-需要先安裝 kind 與 kubectl。
+### 使用真正的 LLM
+
+預設沒有 API key，會使用 mock LLM：它照固定規則產生報告（標示「模擬模式」），但一樣經過完整的 agent 迴圈與工具。要讓 Claude 真正調查：
 
 ```bash
-kind create cluster --name forecast
-kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/
-kubectl -n forecast get pods
-kubectl -n forecast port-forward svc/frontend 8080:80
+# .env
+ANTHROPIC_API_KEY=sk-ant-...
+LLM_MODEL=claude-haiku-5-5     # 開發用便宜的小模型；要更好的推理可改 claude-sonnet-5-5
 ```
 
-打開 http://localhost:8080。
+然後 `docker compose up -d` 重新啟動。每份報告都會記錄 token 用量，方便估算費用。
 
-image 從 GHCR 拉取。若 GHCR 上的 package 設為私有，需要另外建立 imagePullSecret，或把 package 改成公開。
+## 模擬資料
+
+`data/simulated/` 是 14 天、每 5 分鐘一筆的監控資料（由 `scripts/generate_simulated_data.py` 用固定亂數種子產生），裡面埋了三個不同原因的事件，指標、log、部署紀錄的時間互相對得上：
+
+| 時間（UTC） | 現象 | 真正原因 |
+| --- | --- | --- |
+| 10-05 12:00 | 流量暴增、CPU 跟著升高 | 行銷推播，不是故障 |
+| 10-06 06:05 | 延遲與錯誤率飆升 | 06:00 部署 api v2.3.0，連線池 50 → 10 |
+| 10-07 03:10 | 只有 CPU 飆高，流量正常 | 凌晨報表匯出，資料量是平常的 30 倍 |
+
+部署紀錄裡也有兩筆「部署後沒有出事」的正常部署：agent 不能看到部署就認定是原因。
+
+## 偵測方法與評估
+
+1. 資料整理成等間隔，缺漏內插補上
+2. STL 把序列拆成趨勢 + 季節性（每日週期）+ 殘差，趨勢 + 季節性 = 正常值
+3. 殘差用中位數與 MAD 標準化（robust z-score），不會被異常值本身拉偏
+4. 第二輪：挖掉第一輪的異常點再估一次正常值，避免尖峰滲進季節性
+5. |分數| > 4 的點為異常，相鄰的異常點合併成事件，至少 2 個點才成立
+
+參數用模擬資料（6 個已知事件）與 NAB（Numenta Anomaly Benchmark，8 個已知異常）掃描選定：
+
+| 設定 | 模擬資料 | NAB | 每條序列耗時 |
+| --- | --- | --- | --- |
+| STL 預設參數、單點即成立 | 6/6 抓到，34 個誤報 | 8/8 | 11.5 秒 |
+| seasonal=31 + jump、至少 2 點 | 6/6 抓到，0 個誤報 | 8/8 | 0.6 秒 |
+| 再加上兩輪偵測（目前） | 6/6 抓到，0 個誤報 | 8/8，窗外事件 23 → 19 | 1.3 秒 |
+
+NAB 資料是 AGPL 授權，不放進 Git，需要時執行 `python scripts/download_nab.py`。
 
 ## API
 
 | 方法 | 路徑 | 說明 |
 | --- | --- | --- |
 | GET | `/health` | 健康檢查，K8s probe 使用 |
+| GET | `/samples` | 內建範例指標清單 |
 | POST | `/datasets` | 上傳 CSV，回傳 `dataset_id` |
-| POST | `/forecast` | 輸入 `dataset_id` 與 `horizon`，回傳預測值與區間 |
-| GET | `/forecasts` | 列出過去的預測紀錄 |
+| POST | `/datasets/samples/{name}` | 載入內建範例 |
+| POST | `/detections` | 偵測異常，事件排入調查佇列 |
+| GET | `/incidents` | 列出事件（可用 `dataset_id` 篩選） |
+| GET | `/incidents/{id}` | 單一事件與完整報告 |
+| POST | `/incidents/{id}/investigate` | 重新調查（略過報告快取） |
+
+## 部署到 Kubernetes（kind）
+
+> 第 3 週完成。
 
 ## CI/CD 流程
 
-每次開 PR 或推送到 `main`：
+> 第 2 週完成。規劃：
 
 1. **lint**：ruff 檢查程式碼風格
-2. **測試**：pytest，啟動 MongoDB 與 Redis 作為測試服務，覆蓋率低於 70% 即失敗
+2. **測試**：pytest，LLM 一律用 mock（不花錢、結果固定），覆蓋率低於 70% 即失敗
 3. **建置與掃描**：建 Docker image，Trivy 掃描，有 CRITICAL 弱點即失敗
 4. **推送**（僅限 `main`）：image 推到 GHCR，tag 為 commit SHA
-
-`main` 設有 branch protection，必須透過 PR 合併且 CI 通過。
 
 ## 在本機跑測試
 
 ```bash
 cd api
 pip install -r requirements-dev.txt
-pytest --cov=app
-ruff check .
+pytest
 ```
 
 ## 設計決策
 
-> TODO：以下是起頭，請改成你自己的理由與實際觀察。
-
-- **為什麼用 Redis 快取**：同一份資料、同樣天數的預測結果不會變，重複計算是浪費。
+- **為什麼偵測不交給 LLM**：見上面「設計原則」。統計方法結果可重現、可以用已知異常評估；LLM 每次回答可能不同，也說不出門檻在哪。
+- **為什麼 agent 自己寫迴圈，不用 LangChain**：只有 3 個工具，官方 SDK 的 tool use 就夠用。迴圈約 60 行，每一步都看得到，出問題時好查。
+- **為什麼 Redis 從快取改成佇列**：預測服務的計算不到 1 秒，快取的價值有限；agent 一次要幾秒到幾十秒，必須放到背景。Redis 同時保留「報告快取」的角色，避免同一事件重複花 LLM 費用。
+- **為什麼 worker 和 API 共用同一個 image**：兩者永遠是同一版程式碼，K8s 上可以各自調整副本數。
+- **為什麼要有 mock LLM**：CI 每次跑都呼叫真的 API 會花錢，結果也不固定；沒有 API key 的人也能照 README 跑起來看到完整流程。mock 走同樣的迴圈與工具，測試才有意義。
+- **為什麼工具回傳要壓縮**：工具結果會整段送進 LLM，每個 token 都要錢。log 依樣式分組計數（100 筆同樣的錯誤只佔一行），指標降採樣成 36 段並附上前一天同時段當基準。
+- **為什麼每次偵測最多 10 個事件、每次調查最多 8 回合**：每個事件、每個回合都是 LLM 費用，要有上限。
 - **為什麼用 kind 而不是雲端 K8s**：免費、可在筆電上重現，任何人都能照 README 跑起來。
 - **為什麼這次不做 Istio**：設定與資源需求都高，一個月的時程內優先把 CI/CD 與 K8s 做完整。
-- **為什麼把模型放在 `services/model.py`**：模型與 API 分開，換應用時只需要改這個檔案和對應的路由。
 
 ## 踩坑紀錄
 
-> TODO：每次卡關超過 30 分鐘就記一筆。
-
 | 問題 | 原因 | 解法 |
 | --- | --- | --- |
-| 前端顯示的預測時間比實際早 8 小時 | MongoDB 讀回的 datetime 預設不帶時區，前端把它當成本地時間 | `MongoClient(..., tz_aware=True)`，API 回傳的時間會帶 `Z`（UTC），瀏覽器再換成台灣時間 |
+| 前端顯示的時間比實際早 8 小時 | MongoDB 讀回的 datetime 預設不帶時區，前端把它當成本地時間 | `MongoClient(..., tz_aware=True)`，API 回傳的時間會帶時區 |
 | Windows 上 commit 的檔案變成 CRLF 換行 | Git for Windows 預設 `core.autocrlf=true`，進到 Linux 容器的設定檔或腳本可能出錯 | 加 `.gitattributes`（`* text=auto eol=lf`）統一用 LF |
-| | | |
+| 3 天的資料偵測出整天都是異常 | 5 分鐘資料的每日週期是 288 點，3 天時每個時段只有 3 個點估季節性，STL 過度擬合，殘差幾乎都是 0，MAD 極小，一點偏差就被放大 | 模擬資料延長到 14 天；少於 4 個週期就不用 STL，改用滾動中位數 |
+| worker 一直報 `Timeout reading from socket` | `BRPOP` 會阻塞等待 5 秒，socket 讀取逾時和它差不多長，等任務時被誤判成斷線 | socket 逾時設成 10 秒，比 BRPOP 等待時間長 |
+| API 容器重建後，前端回 502 Bad Gateway | Nginx 的 `proxy_pass` 寫死主機名稱時只在啟動時查一次 IP，API 換 IP 後還打舊的 | 改用 `resolver` + 變數動態解析；DNS 伺服器由官方 image 從 `resolv.conf` 讀出，Docker 與 K8s 都適用 |
+| `docker compose up` 報 `pull access denied for aiops-api` | worker 只寫 `image` 沒寫 `build`，compose 以為要去 Docker Hub 下載 | worker 也寫上同樣的 `build`，第二次建置會命中快取 |
 
 ## 未來工作
 
+- 部署紀錄改接自己的 GitHub Actions 紀錄，log 改接 Loki、指標改接 Prometheus
+- 可靠佇列：改用 `BLMOVE` 把任務移到處理中清單，worker 當掉時任務不會遺失
+- 用 prompt caching 降低多回合調查的輸入 token 費用
 - 用 Istio 做金絲雀發布，新版模型先接 10% 流量
 - 改用 Helm 管理 K8s 設定
 - 部署到公有雲（GKE 或 EKS）
-- 加入 Prometheus 與 Grafana 監控
