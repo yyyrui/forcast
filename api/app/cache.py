@@ -29,7 +29,9 @@ def get_redis() -> redis.Redis:
         settings.redis_url,
         decode_responses=True,  # 取回來直接是 str，不是 bytes
         socket_connect_timeout=2,
-        # 不設 socket_timeout：worker 的 BRPOP 本來就會「阻塞等待」，設了反而會被誤判逾時
+        # 讀取逾時要比 worker 的 BRPOP 等待時間（5 秒）長：BRPOP 本來就會「阻塞等待」，
+        # 逾時太短會在等任務時被誤判成斷線（實測：預設值下 worker 一直報 Timeout reading from socket）
+        socket_timeout=10,
     )
 
 
