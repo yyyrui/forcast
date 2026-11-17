@@ -1,0 +1,62 @@
+# 一個指令啟動四個服務：docker compose up --build
+#   frontend (Nginx)  →  api (FastAPI)  →  redis（快取）
+#                                       →  mongo（資料集與預測紀錄）
+#
+# 帳號密碼從同目錄的 .env 讀取（先 cp .env.example .env）
+
+services:
+  mongo:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:?請先建立 .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?請先建立 .env}
+    volumes:
+      # 具名 volume：容器刪掉重建，資料仍然保留
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # 不對外開 port：只有同一個網路裡的 api 連得到
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./api
+    environment:
+      # 主機名稱 "mongo"、"redis" 就是上面的服務名稱，由 compose 內建 DNS 解析
+      MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
+      MONGO_DB: ${MONGO_DB:-forecast}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+    depends_on:
+      # 等資料庫真的可以連線（healthcheck 通過）才啟動 api
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    ports:
+      - "8000:8000" # 直接開 http://localhost:8000/docs 看 Swagger
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+
+volumes:
+  mongo-data:
