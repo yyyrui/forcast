@@ -103,11 +103,13 @@ demand-forecast-platform/
 需要先安裝 Docker。
 
 ```bash
-git clone https://github.com/<你的帳號>/demand-forecast-platform.git
-cd demand-forecast-platform
+git clone https://github.com/yyyrui/forcast.git
+cd forcast
 cp .env.example .env
 docker compose up --build
 ```
+
+刪掉所有容器再重新啟動（`docker compose down` → `docker compose up`），之前上傳的資料集與預測紀錄仍會保留，因為 MongoDB 的資料放在具名 volume `mongo-data`。要連資料一起清掉用 `docker compose down -v`。
 
 - 前端：http://localhost:8080
 - API 文件（Swagger）：http://localhost:8000/docs
@@ -174,6 +176,8 @@ ruff check .
 
 | 問題 | 原因 | 解法 |
 | --- | --- | --- |
+| 前端顯示的預測時間比實際早 8 小時 | MongoDB 讀回的 datetime 預設不帶時區，前端把它當成本地時間 | `MongoClient(..., tz_aware=True)`，API 回傳的時間會帶 `Z`（UTC），瀏覽器再換成台灣時間 |
+| Windows 上 commit 的檔案變成 CRLF 換行 | Git for Windows 預設 `core.autocrlf=true`，進到 Linux 容器的設定檔或腳本可能出錯 | 加 `.gitattributes`（`* text=auto eol=lf`）統一用 LF |
 | | | |
 
 ## 未來工作
