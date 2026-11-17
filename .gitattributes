@@ -1,0 +1,4 @@
+# 統一用 LF 換行：這些檔案會進 Linux 容器，CRLF 可能讓 shell 腳本或設定檔出錯
+* text=auto eol=lf
+*.pdf binary
+*.png binary
