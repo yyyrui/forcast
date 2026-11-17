@@ -2,16 +2,17 @@
 
 from fastapi import FastAPI
 
-from app.routers import datasets, forecasts
+from app.routers import datasets, detections, incidents
 
 app = FastAPI(
-    title="Demand Forecast Platform",
-    description="上傳銷售資料 CSV，取得未來 N 天的預測值與 80% 預測區間。",
-    version="0.1.0",
+    title="AIOps Incident Investigator",
+    description="上傳監控指標 CSV，統計方法偵測異常，AI agent 調查原因並產生事件報告。",
+    version="0.2.0",
 )
 
 app.include_router(datasets.router)
-app.include_router(forecasts.router)
+app.include_router(detections.router)
+app.include_router(incidents.router)
 
 
 @app.get("/health", tags=["system"])

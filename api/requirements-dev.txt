@@ -1,0 +1,3 @@
+# 開發與測試用的套件（不進正式 image）
+-r requirements.txt
+pytest==9.2.0

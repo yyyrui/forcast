@@ -1,0 +1,58 @@
+[
+  {
+    "timestamp": "2026-09-28 03:00:00",
+    "service": "api",
+    "version": "v2.1.0",
+    "author": "alice",
+    "commit": "47e2a90",
+    "description": "Upgrade FastAPI and pydantic"
+  },
+  {
+    "timestamp": "2026-10-01 08:15:00",
+    "service": "worker",
+    "version": "v0.9.0",
+    "author": "dave",
+    "commit": "b3f81c6",
+    "description": "Add report-export scheduled job (cron: 5 3 * * *)"
+  },
+  {
+    "timestamp": "2026-10-05 02:00:00",
+    "service": "api",
+    "version": "v2.2.0",
+    "author": "alice",
+    "commit": "8f3a1c2",
+    "description": "Add product search filters"
+  },
+  {
+    "timestamp": "2026-10-05 09:30:00",
+    "service": "frontend",
+    "version": "v1.8.0",
+    "author": "bob",
+    "commit": "c41d9e0",
+    "description": "New checkout page layout"
+  },
+  {
+    "timestamp": "2026-10-06 06:00:00",
+    "service": "api",
+    "version": "v2.3.0",
+    "author": "carol",
+    "commit": "e72b5f9",
+    "description": "Switch to new payment-service client; reduce connection pool size 50 -> 10"
+  },
+  {
+    "timestamp": "2026-10-06 06:50:00",
+    "service": "api",
+    "version": "v2.2.1",
+    "author": "carol",
+    "commit": "1a9c3d4",
+    "description": "Rollback to v2.2.x payment client"
+  },
+  {
+    "timestamp": "2026-10-07 10:00:00",
+    "service": "worker",
+    "version": "v0.9.1",
+    "author": "dave",
+    "commit": "5be0f71",
+    "description": "Batch report-export in chunks of 50k rows"
+  }
+]

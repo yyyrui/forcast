@@ -1,0 +1,8 @@
+# build context 是 repo 根目錄：只送 Dockerfile 需要的東西給 Docker，其他都排除
+# （減少傳輸量，也避免 .env 等機密被打包進 image）
+*
+!api/requirements.txt
+!api/app/
+!data/simulated/
+**/__pycache__
+**/*.pyc

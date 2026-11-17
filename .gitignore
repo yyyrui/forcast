@@ -16,3 +16,6 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# NAB 資料集為 AGPL 授權，不進 Git；用 scripts/download_nab.py 下載
+data/nab/

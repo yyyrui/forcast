@@ -1,63 +1,88 @@
 """API 的輸入輸出格式（Pydantic）。
 
 FastAPI 會用這些類別：
-- 自動檢查請求內容（例如 horizon 超出範圍就回 422）
+- 自動檢查請求內容（例如 threshold 超出範圍就回 422）
 - 自動產生 /docs 的 Swagger 文件
 """
 
-from datetime import date, datetime
+from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
-
-MAX_HORIZON = 180
+IncidentStatus = Literal["queued", "investigating", "done", "failed"]
 
 
 class DatasetOut(BaseModel):
     dataset_id: str
     filename: str
+    metric: str = Field(description="指標名稱，agent 調查時會用到，例如 latency_p95_ms")
     rows: int
-    start_date: date
-    end_date: date
+    start: datetime
+    end: datetime
 
 
-class ForecastRequest(BaseModel):
+class DetectionRequest(BaseModel):
     dataset_id: str
-    # ge / le：小於 1 或大於 180 會自動回 422，不用自己寫 if
-    horizon: int = Field(ge=1, le=MAX_HORIZON, description="預測天數")
+    # ge / le：超出範圍自動回 422，不用自己寫 if
+    threshold: float = Field(default=4.0, ge=2.0, le=20.0, description="robust z-score 門檻，越大越嚴格")
 
 
-class HistoryPoint(BaseModel):
-    date: date
+class SeriesPoint(BaseModel):
+    timestamp: datetime
     value: float
+    expected: float = Field(description="趨勢 + 季節性，也就是「正常該有的值」")
+    score: float
+    is_anomaly: bool
 
 
-class ForecastPoint(BaseModel):
-    date: date
-    mean: float
-    lower: float
-    upper: float
+class ToolCall(BaseModel):
+    name: str
+    input: dict
 
 
-class ForecastSummary(BaseModel):
-    """預測紀錄列表用，不含完整數列，回傳比較小。"""
+class Report(BaseModel):
+    summary: str
+    probable_cause: str
+    evidence: list[str]
+    recommendations: list[str]
+    confidence: Literal["low", "medium", "high"]
+    model: str = Field(description="產生報告的模型；mock 表示沒有呼叫 LLM")
+    tool_calls: list[ToolCall] = Field(description="agent 調查過程呼叫了哪些工具，方便檢查它的推理依據")
+    input_tokens: int = 0
+    output_tokens: int = 0
+    generated_at: datetime
+    from_cache: bool = Field(default=False, description="true 表示直接取自 Redis 報告快取，沒有呼叫 LLM")
 
-    forecast_id: str
+
+class IncidentSummary(BaseModel):
+    incident_id: str
     dataset_id: str
-    filename: str
-    horizon: int
-    model: str
+    metric: str
+    start: datetime
+    end: datetime
+    peak_time: datetime
+    peak_value: float
+    expected: float
+    score: float
+    direction: Literal["spike", "drop"]
+    points: int
+    status: IncidentStatus
     created_at: datetime
 
 
-class ForecastOut(BaseModel):
-    forecast_id: str
+class IncidentOut(IncidentSummary):
+    report: Report | None = None
+    error: str | None = None
+
+
+class DetectionOut(BaseModel):
+    detection_id: str
     dataset_id: str
-    filename: str
-    horizon: int
-    model: str
-    level: float
+    metric: str
+    method: str
+    threshold: float
+    step_seconds: int
     created_at: datetime
-    cached: bool = Field(description="true 表示這次結果來自 Redis 快取")
-    history: list[HistoryPoint]
-    forecast: list[ForecastPoint]
+    points: list[SeriesPoint]
+    incidents: list[IncidentSummary]
