@@ -2,7 +2,7 @@
 
 from fastapi import FastAPI
 
-from app.routers import datasets
+from app.routers import datasets, forecasts
 
 app = FastAPI(
     title="Demand Forecast Platform",
@@ -11,6 +11,7 @@ app = FastAPI(
 )
 
 app.include_router(datasets.router)
+app.include_router(forecasts.router)
 
 
 @app.get("/health", tags=["system"])
