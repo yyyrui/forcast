@@ -1,13 +1,19 @@
-// 前端邏輯：上傳 CSV → 呼叫預測 API → 用 Chart.js 畫圖 → 顯示預測紀錄
+// 前端邏輯：選資料 → 偵測異常（畫圖、標出異常點）→ 列出事件 → 輪詢 agent 的調查報告
 //
 // 所有請求都打 /api/...，由 Nginx 轉給後端（見 nginx.conf），
 // 所以瀏覽器只跟同一個網址溝通，不需要處理 CORS。
 
 const API = "/api";
+const POLL_MS = 3000;
 
 const $ = (id) => document.getElementById(id);
 let currentDatasetId = null;
+let selectedIncidentId = null;
 let chart = null;
+let pollTimer = null;
+
+const STATUS_TEXT = { queued: "排隊中", investigating: "調查中", done: "完成", failed: "失敗" };
+const CONFIDENCE_TEXT = { high: "高", medium: "中", low: "低" };
 
 // 統一處理 API 回應：失敗時把後端的 detail 訊息拿出來顯示
 async function request(path, options = {}) {
@@ -27,111 +33,130 @@ function setStatus(el, text, kind = "") {
   el.className = "status " + kind;
 }
 
-// ---------- 1. 上傳 ----------
-$("upload-btn").addEventListener("click", async () => {
-  const file = $("file-input").files[0];
-  const status = $("upload-status");
-  if (!file) return setStatus(status, "請先選擇檔案", "error");
+// 一律顯示 UTC，和 log、報告裡的時間對得上
+function fmtUTC(iso) {
+  return new Date(iso).toISOString().slice(0, 16).replace("T", " ");
+}
 
-  const form = new FormData();
-  form.append("file", file);
+// 用 textContent 建元素，避免資料裡的 HTML 被瀏覽器執行（XSS）
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
 
-  setStatus(status, "上傳中…");
+// ---------- 1. 選擇資料 ----------
+async function loadSamples() {
+  const select = $("sample-select");
   try {
-    const ds = await request("/datasets", { method: "POST", body: form });
-    currentDatasetId = ds.dataset_id;
-    $("forecast-btn").disabled = false;
-    setStatus(status, `已上傳 ${ds.filename}：${ds.rows} 筆，${ds.start_date} ~ ${ds.end_date}`, "ok");
+    const names = await request("/samples");
+    select.innerHTML = "";
+    for (const name of names) select.append(new Option(name, name));
+    // 預設選延遲：這個指標的事件最明顯
+    if (names.includes("latency_p95_ms")) select.value = "latency_p95_ms";
   } catch (err) {
-    setStatus(status, "上傳失敗：" + err.message, "error");
-  }
-});
-
-// ---------- 2. 預測 ----------
-async function runForecast(datasetId, horizon) {
-  const status = $("forecast-status");
-  setStatus(status, "計算中…");
-  const t0 = performance.now();
-  try {
-    const result = await request("/forecast", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dataset_id: datasetId, horizon }),
-    });
-    const ms = Math.round(performance.now() - t0);
-    status.innerHTML = "";
-    status.className = "status ok";
-    status.append(`${result.filename}：預測 ${result.horizon} 天，耗時 ${ms} ms `);
-    if (result.cached) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = "來自 Redis 快取";
-      status.append(badge);
-    }
-    drawChart(result);
-    loadHistory();
-  } catch (err) {
-    setStatus(status, "預測失敗：" + err.message, "error");
+    select.innerHTML = '<option value="">無法載入範例</option>';
   }
 }
 
-$("forecast-btn").addEventListener("click", () => {
-  const horizon = Number($("horizon").value);
-  runForecast(currentDatasetId, horizon);
+function onDatasetReady(ds) {
+  currentDatasetId = ds.dataset_id;
+  $("detect-btn").disabled = false;
+  setStatus(
+    $("upload-status"),
+    `已載入 ${ds.filename}（指標 ${ds.metric}）：${ds.rows} 筆，${fmtUTC(ds.start)} ~ ${fmtUTC(ds.end)} UTC`,
+    "ok",
+  );
+}
+
+$("sample-btn").addEventListener("click", async () => {
+  const name = $("sample-select").value;
+  if (!name) return;
+  setStatus($("upload-status"), "載入中…");
+  try {
+    onDatasetReady(await request(`/datasets/samples/${encodeURIComponent(name)}`, { method: "POST" }));
+  } catch (err) {
+    setStatus($("upload-status"), "載入失敗：" + err.message, "error");
+  }
 });
 
-// ---------- 圖表 ----------
+$("upload-btn").addEventListener("click", async () => {
+  const file = $("file-input").files[0];
+  if (!file) return setStatus($("upload-status"), "請先選擇檔案", "error");
+  const form = new FormData();
+  form.append("file", file);
+  const metric = $("metric-input").value.trim();
+  if (metric) form.append("metric", metric);
+
+  setStatus($("upload-status"), "上傳中…");
+  try {
+    onDatasetReady(await request("/datasets", { method: "POST", body: form }));
+  } catch (err) {
+    setStatus($("upload-status"), "上傳失敗：" + err.message, "error");
+  }
+});
+
+// ---------- 2. 偵測 ----------
+$("detect-btn").addEventListener("click", async () => {
+  const status = $("detect-status");
+  setStatus(status, "偵測中…（STL 分解大約需要幾秒）");
+  const t0 = performance.now();
+  try {
+    const result = await request("/detections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dataset_id: currentDatasetId, threshold: Number($("threshold").value) }),
+    });
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    const n = result.incidents.length;
+    setStatus(
+      status,
+      `${result.metric}：${result.points.length} 個點，找到 ${n} 個事件（${result.method}，門檻 ${result.threshold}，${sec} 秒）` +
+        (n ? "，已交給 agent 調查" : ""),
+      "ok",
+    );
+    drawChart(result);
+    renderIncidents(result.incidents);
+    schedulePoll();
+  } catch (err) {
+    setStatus(status, "偵測失敗：" + err.message, "error");
+  }
+});
+
 function drawChart(result) {
-  const hist = result.history;
-  const fc = result.forecast;
-
-  // x 軸：歷史日期接著預測日期
-  const labels = [...hist.map((p) => p.date), ...fc.map((p) => p.date)];
-
-  // 每條線長度都要跟 labels 一樣，沒有值的地方填 null（Chart.js 會留空）
-  const pad = (n) => Array(n).fill(null);
-  // 預測線從最後一筆歷史資料開始畫，兩條線才會接起來
-  const last = hist[hist.length - 1].value;
-  const histData = [...hist.map((p) => p.value), ...pad(fc.length)];
-  const meanData = [...pad(hist.length - 1), last, ...fc.map((p) => p.mean)];
-  const upperData = [...pad(hist.length - 1), last, ...fc.map((p) => p.upper)];
-  const lowerData = [...pad(hist.length - 1), last, ...fc.map((p) => p.lower)];
-
-  const pct = Math.round(result.level * 100);
-  const datasets = [
-    { label: "歷史資料", data: histData, borderColor: "#6b7280", borderWidth: 1.5 },
-    { label: "預測值", data: meanData, borderColor: "#2563eb", borderWidth: 2 },
-    // fill: "+1" → 把這條線和「下一條」（區間下界）之間塗色，就是陰影帶
-    {
-      label: `${pct}% 預測區間`, data: upperData, borderColor: "transparent",
-      backgroundColor: "rgba(37, 99, 235, 0.18)", fill: "+1",
-    },
-    { label: `${pct}% 區間下界`, data: lowerData, borderColor: "transparent" },
-  ];
+  const labels = result.points.map((p) => fmtUTC(p.timestamp));
+  const values = result.points.map((p) => p.value);
+  const expected = result.points.map((p) => p.expected);
+  // 只有異常點有值，其他填 null → Chart.js 只畫出異常點
+  const anomalies = result.points.map((p) => (p.is_anomaly ? p.value : null));
 
   if (chart) chart.destroy();
   chart = new Chart($("chart"), {
     type: "line",
-    data: { labels, datasets },
+    data: {
+      labels,
+      datasets: [
+        { label: "實際值", data: values, borderColor: "#6b7280", borderWidth: 1, pointRadius: 0 },
+        {
+          label: "正常值（趨勢 + 季節性）", data: expected, borderColor: "#2563eb",
+          borderWidth: 1.5, borderDash: [4, 3], pointRadius: 0,
+        },
+        {
+          label: "異常點", data: anomalies, showLine: false, pointRadius: 3,
+          pointBackgroundColor: "#dc2626", pointBorderColor: "#dc2626",
+        },
+      ],
+    },
     options: {
       maintainAspectRatio: false,
       animation: false,
-      elements: { point: { radius: 0 } },
       interaction: { mode: "index", intersect: false },
-      scales: { x: { ticks: { maxTicksLimit: 12 } } },
+      scales: { x: { ticks: { maxTicksLimit: 10 } } },
       plugins: {
-        legend: {
-          // 區間上下界不需要各自出現在圖例，只留一個說明
-          labels: { filter: (item) => !item.text.includes("下界") },
-        },
         tooltip: {
           callbacks: {
-            label: (ctx) => {
-              if (ctx.parsed.y == null) return null;
-              // 第 3 條線（index 2）圖例叫「預測區間」，但 tooltip 要寫清楚是上界
-              const name = ctx.datasetIndex === 2 ? `${pct}% 區間上界` : ctx.dataset.label;
-              return `${name}：${ctx.parsed.y.toFixed(1)}`;
-            },
+            label: (ctx) => (ctx.parsed.y == null ? null : `${ctx.dataset.label}：${ctx.parsed.y.toFixed(2)}`),
           },
         },
       },
@@ -139,51 +164,132 @@ function drawChart(result) {
   });
 }
 
-// ---------- 3. 預測紀錄 ----------
-async function loadHistory() {
-  const body = $("history-body");
+// ---------- 3. 事件列表 ----------
+async function loadIncidents() {
+  const query = currentDatasetId ? `?dataset_id=${currentDatasetId}` : "?limit=20";
   try {
-    const items = await request("/forecasts?limit=20");
-    body.innerHTML = "";
-    if (items.length === 0) {
-      body.innerHTML = '<tr><td colspan="5" class="hint">還沒有預測紀錄</td></tr>';
-      return;
-    }
-    for (const item of items) {
-      const tr = document.createElement("tr");
-      // 用 textContent 塞值，避免檔名裡的 HTML 被瀏覽器執行（XSS）
-      const cells = [
-        new Date(item.created_at).toLocaleString("zh-TW"),
-        item.filename,
-        item.horizon,
-        item.model,
-      ];
-      for (const text of cells) {
-        const td = document.createElement("td");
-        td.textContent = text;
-        tr.append(td);
-      }
-      const td = document.createElement("td");
-      const btn = document.createElement("button");
-      btn.className = "secondary";
-      btn.textContent = "再看一次";
-      // 同樣的 dataset + 天數，一小時內會直接命中 Redis 快取
-      btn.addEventListener("click", () => runForecast(item.dataset_id, item.horizon));
-      td.append(btn);
-      tr.append(td);
-      body.append(tr);
-    }
+    const items = await request("/incidents" + query);
+    // 列表依時間排序比較好讀
+    items.sort((a, b) => a.start.localeCompare(b.start));
+    renderIncidents(items);
+    return items;
   } catch (err) {
+    const body = $("incident-body");
     body.innerHTML = "";
     const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 5;
-    td.className = "status error";
-    td.textContent = "無法載入紀錄：" + err.message;
+    const td = el("td", "無法載入事件：" + err.message, "status error");
+    td.colSpan = 6;
     tr.append(td);
+    body.append(tr);
+    return [];
+  }
+}
+
+function renderIncidents(items) {
+  const body = $("incident-body");
+  body.innerHTML = "";
+  if (items.length === 0) {
+    body.innerHTML = '<tr><td colspan="6" class="hint">沒有事件</td></tr>';
+    return;
+  }
+  for (const item of items) {
+    const tr = document.createElement("tr");
+    if (item.incident_id === selectedIncidentId) tr.className = "selected";
+    tr.append(
+      el("td", `${fmtUTC(item.start)} ~ ${fmtUTC(item.end).slice(11)}`),
+      el("td", item.metric),
+      el("td", `${item.direction === "spike" ? "↑ 升高" : "↓ 下降"}  ${item.peak_value.toFixed(1)}（正常 ${item.expected.toFixed(1)}）`),
+      el("td", item.score.toFixed(1)),
+    );
+    const statusTd = document.createElement("td");
+    statusTd.append(el("span", STATUS_TEXT[item.status] ?? item.status, "badge " + item.status));
+    tr.append(statusTd);
+
+    const actionTd = document.createElement("td");
+    const btn = el("button", "查看報告", "secondary");
+    btn.disabled = item.status !== "done" && item.status !== "failed";
+    btn.addEventListener("click", () => showReport(item.incident_id));
+    actionTd.append(btn);
+    tr.append(actionTd);
     body.append(tr);
   }
 }
 
-$("refresh-btn").addEventListener("click", loadHistory);
-loadHistory();
+// 還有事件在排隊或調查中，就每 3 秒更新一次；全部完成就停止
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    const items = await loadIncidents();
+    if (items.some((i) => i.status === "queued" || i.status === "investigating")) schedulePoll();
+  }, POLL_MS);
+}
+
+$("refresh-btn").addEventListener("click", async () => {
+  await loadIncidents();
+  schedulePoll();
+});
+
+// ---------- 報告 ----------
+async function showReport(incidentId) {
+  selectedIncidentId = incidentId;
+  const inc = await request(`/incidents/${incidentId}`);
+  const section = $("report");
+  const body = $("report-body");
+  section.style.display = "block";
+  body.innerHTML = "";
+  $("report-title").textContent = `調查報告：${inc.metric} ${fmtUTC(inc.start)} UTC`;
+
+  if (inc.status === "failed") {
+    body.append(el("p", "調查失敗：" + (inc.error ?? "未知錯誤"), "status error"));
+  } else if (inc.report) {
+    const r = inc.report;
+    body.append(el("p", r.summary));
+
+    body.append(el("h3", "可能原因"));
+    const cause = el("p", r.probable_cause + " ");
+    cause.append(el("span", `信心：${CONFIDENCE_TEXT[r.confidence] ?? r.confidence}`, "badge info"));
+    body.append(cause);
+
+    body.append(el("h3", "證據"));
+    const ev = document.createElement("ul");
+    for (const e of r.evidence) ev.append(el("li", e));
+    body.append(ev);
+
+    body.append(el("h3", "建議處理"));
+    const rec = document.createElement("ul");
+    for (const e of r.recommendations) rec.append(el("li", e));
+    body.append(rec);
+
+    const meta = [
+      `模型：${r.model}`,
+      `工具呼叫 ${r.tool_calls.length} 次`,
+      `tokens：輸入 ${r.input_tokens} / 輸出 ${r.output_tokens}`,
+      `產生時間：${fmtUTC(r.generated_at)} UTC`,
+    ];
+    if (r.from_cache) meta.push("來自 Redis 報告快取");
+    body.append(el("p", meta.join(" · "), "meta"));
+
+    // 顯示 agent 查了哪些東西：方便檢查它的結論有沒有根據
+    const details = document.createElement("details");
+    details.append(el("summary", "agent 的調查步驟（工具呼叫）"));
+    details.append(el("pre", r.tool_calls.map((c) => `${c.name} ${JSON.stringify(c.input)}`).join("\n")));
+    body.append(details);
+  }
+  loadIncidents();
+  section.scrollIntoView({ behavior: "smooth" });
+}
+
+$("reinvestigate-btn").addEventListener("click", async () => {
+  if (!selectedIncidentId) return;
+  try {
+    await request(`/incidents/${selectedIncidentId}/investigate`, { method: "POST" });
+    $("report").style.display = "none";
+    await loadIncidents();
+    schedulePoll();
+  } catch (err) {
+    alert("無法重新調查：" + err.message);
+  }
+});
+
+loadSamples();
+loadIncidents();
