@@ -1,5 +1,21 @@
 [
   {
+    "timestamp": "2026-09-28 03:00:00",
+    "service": "api",
+    "version": "v2.1.0",
+    "author": "alice",
+    "commit": "47e2a90",
+    "description": "Upgrade FastAPI and pydantic"
+  },
+  {
+    "timestamp": "2026-10-01 08:15:00",
+    "service": "worker",
+    "version": "v0.9.0",
+    "author": "dave",
+    "commit": "b3f81c6",
+    "description": "Add report-export scheduled job (cron: 5 3 * * *)"
+  },
+  {
     "timestamp": "2026-10-05 02:00:00",
     "service": "api",
     "version": "v2.2.0",

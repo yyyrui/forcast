@@ -2,7 +2,7 @@
 
 為什麼要自己產生：agent 調查時要「交叉比對」指標、log、部署紀錄，
 三者的時間必須對得上，公開資料集通常只有指標。所以這裡用固定的亂數種子，
-在 3 天的資料裡埋三個不同原因的事件，讓 agent 有線索可以查：
+在 14 天的資料裡（09-24 ~ 10-07）埋三個不同原因的事件，讓 agent 有線索可以查：
 
   A. 10-06 06:00 部署 api v2.3.0（連線池 50 → 10）→ 延遲與錯誤率飆升，06:50 回滾
   B. 10-07 03:10 凌晨排程的報表匯出 → 只有 CPU 飆高，流量正常
@@ -19,9 +19,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent.parent / "data" / "simulated"
-START = datetime(2026, 10, 5)
+START = datetime(2026, 9, 24)
 STEP = timedelta(minutes=5)
-POINTS = 3 * 24 * 12  # 3 天，每 5 分鐘一點
+POINTS = 14 * 24 * 12  # 14 天，每 5 分鐘一點（和 NAB 的長度相近，STL 才估得準每日週期）
 
 rng = random.Random(20261005)
 
@@ -128,12 +128,28 @@ def generate_logs() -> list[dict]:
         log(t(5, 11, 58), "INFO", "notifier", "Push campaign 'double-11-preview' sent to 2.1M users"),
         log(t(5, 12, 3), "WARN", "autoscaler", "Scaling api from 4 to 8 replicas (cpu target exceeded)"),
         log(t(5, 12, 45), "INFO", "autoscaler", "Scaling api from 8 to 4 replicas"),
+        log(t(7, 3, 6), "INFO", "worker", "report-export: monthly reconciliation enabled, exporting full history"),
     ]
+
+    # report-export 從 10-01 起每天 03:05 執行；平常資料量小、2 分鐘內跑完，CPU 沒有異常
+    # 只有 10-07 那次資料量是平常的 30 倍 → agent 可以比對出這個差異
+    for day in range(1, 7):
+        ts = datetime(2026, 10, day, 3, 5)
+        rows = rng.randint(35_000, 45_000)
+        logs.append(log(ts, "INFO", "worker", "Scheduled job report-export started (cron: 5 3 * * *)"))
+        logs.append(log(ts + timedelta(minutes=2), "INFO", "worker",
+                        f"Scheduled job report-export finished: {rows:,} rows in 2m"))
+
     logs.sort(key=lambda r: r["timestamp"])
     return logs
 
 
 DEPLOYMENTS = [
+    # 前兩筆是「正常」的部署，之後沒有發生事件：agent 不能看到部署就認定是原因
+    {"timestamp": "2026-09-28 03:00:00", "service": "api", "version": "v2.1.0",
+     "author": "alice", "commit": "47e2a90", "description": "Upgrade FastAPI and pydantic"},
+    {"timestamp": "2026-10-01 08:15:00", "service": "worker", "version": "v0.9.0",
+     "author": "dave", "commit": "b3f81c6", "description": "Add report-export scheduled job (cron: 5 3 * * *)"},
     {"timestamp": "2026-10-05 02:00:00", "service": "api", "version": "v2.2.0",
      "author": "alice", "commit": "8f3a1c2", "description": "Add product search filters"},
     {"timestamp": "2026-10-05 09:30:00", "service": "frontend", "version": "v1.8.0",

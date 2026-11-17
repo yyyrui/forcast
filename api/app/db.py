@@ -12,8 +12,9 @@ from pymongo.database import Database
 
 from app.config import settings
 
-DATASETS = "datasets"
-FORECASTS = "forecasts"
+DATASETS = "datasets"  # 上傳的指標資料
+DETECTIONS = "detections"  # 每次偵測的紀錄
+INCIDENTS = "incidents"  # 偵測出的事件，以及 agent 寫的調查報告
 
 
 @lru_cache
