@@ -1,6 +1,6 @@
 # 需求預測服務平台（Demand Forecast Platform）
+![Uploading image.png…]()
 
-![CI](https://github.com/<你的帳號>/demand-forecast-platform/actions/workflows/ci.yml/badge.svg)
 
 上傳銷售資料 CSV，取得未來 N 天的預測值與 80% 預測區間。後端以 FastAPI 撰寫，用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
 
