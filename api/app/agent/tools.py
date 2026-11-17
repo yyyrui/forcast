@@ -1,0 +1,267 @@
+"""agent 可以呼叫的工具。
+
+目前資料來源是 data/simulated/ 底下的模擬監控資料；換成真實環境時，
+只要把這裡的函式改成查 Prometheus、Loki、CI/CD 紀錄等，agent 其他部分不用改。
+
+設計重點：工具回傳的內容會整段送進 LLM，每個 token 都要錢，所以
+- 指標：降採樣成最多 36 段，附上「前一天同時段」當比較基準
+- log：數字換成 <n> 後依訊息樣式分組計數，100 筆同樣的錯誤只佔一行
+- 時間窗最多 48 小時，避免 agent 一次把所有資料拉進來
+"""
+
+import json
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from app.config import settings
+
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+MAX_WINDOW = pd.Timedelta(hours=48)
+MAX_METRIC_BINS = 36
+MAX_LOG_PATTERNS = 20
+LEVEL_RANK = {"INFO": 0, "WARN": 1, "ERROR": 2}
+
+SUBMIT_REPORT = "submit_report"
+
+
+class ToolError(ValueError):
+    """工具參數錯誤。訊息會以 is_error 的 tool_result 回給 LLM，讓它自己修正後重試。"""
+
+
+class MonitoringData:
+    """模擬的監控系統：指標、log、部署紀錄。"""
+
+    def __init__(self, data_dir: Path) -> None:
+        base = data_dir / "simulated"
+        self.metrics: dict[str, pd.Series] = {}
+        for path in sorted((base / "metrics").glob("*.csv")):
+            df = pd.read_csv(path, parse_dates=["timestamp"])
+            self.metrics[path.stem] = df.set_index("timestamp")["value"]
+
+        log_path = base / "logs" / "app.log"
+        if log_path.exists():
+            self.logs = pd.read_json(log_path, lines=True, convert_dates=False)
+            self.logs["timestamp"] = pd.to_datetime(self.logs["timestamp"])
+        else:
+            self.logs = pd.DataFrame(columns=["timestamp", "level", "service", "message"])
+
+        deploy_path = base / "deployments.json"
+        self.deployments = json.loads(deploy_path.read_text()) if deploy_path.exists() else []
+
+    def metric_names(self) -> list[str]:
+        return list(self.metrics)
+
+    def time_range(self) -> tuple[str, str] | None:
+        if not self.metrics:
+            return None
+        first = min(s.index.min() for s in self.metrics.values())
+        last = max(s.index.max() for s in self.metrics.values())
+        return first.strftime(TIME_FORMAT), last.strftime(TIME_FORMAT)
+
+
+@lru_cache
+def get_monitoring_data() -> MonitoringData:
+    return MonitoringData(settings.data_dir)
+
+
+def _parse_window(start: str, end: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+    try:
+        t0, t1 = pd.Timestamp(start), pd.Timestamp(end)
+    except ValueError as exc:
+        raise ToolError(f"時間格式錯誤，請用 YYYY-MM-DD HH:MM:SS：{exc}") from exc
+    if t0.tzinfo is not None:  # 帶時區的話換成 UTC 再去掉時區，和資料一致
+        t0 = t0.tz_convert("UTC").tz_localize(None)
+    if t1.tzinfo is not None:
+        t1 = t1.tz_convert("UTC").tz_localize(None)
+    if t1 <= t0:
+        raise ToolError("end 必須晚於 start")
+    if t1 - t0 > MAX_WINDOW:
+        raise ToolError("時間窗最多 48 小時，請縮小範圍")
+    return t0, t1
+
+
+def _fmt(ts: pd.Timestamp) -> str:
+    return ts.strftime(TIME_FORMAT)
+
+
+def get_metrics(data: MonitoringData, metric: str, start: str, end: str) -> dict:
+    if metric not in data.metrics:
+        raise ToolError(f"沒有這個指標：{metric}。可用的指標：{', '.join(data.metric_names())}")
+    t0, t1 = _parse_window(start, end)
+    series = data.metrics[metric]
+    window = series[t0:t1]
+    if window.empty:
+        return {"metric": metric, "start": start, "end": end, "message": "這個時段沒有資料"}
+
+    # 降採樣：切成最多 36 段，每段給平均與最大值（最大值保留尖峰，平均看整體水位）
+    bins = np.array_split(np.arange(len(window)), min(MAX_METRIC_BINS, len(window)))
+    points = [
+        {
+            "time": _fmt(window.index[idx[0]]),
+            "mean": round(float(window.iloc[idx].mean()), 3),
+            "max": round(float(window.iloc[idx].max()), 3),
+        }
+        for idx in bins
+    ]
+
+    previous = series[t0 - pd.Timedelta(days=1) : t1 - pd.Timedelta(days=1)]
+    return {
+        "metric": metric,
+        "start": _fmt(window.index[0]),
+        "end": _fmt(window.index[-1]),
+        "stats": {
+            "min": round(float(window.min()), 3),
+            "max": round(float(window.max()), 3),
+            "mean": round(float(window.mean()), 3),
+        },
+        # 前一天同時段：判斷「現在這個數值算不算高」的基準
+        "same_window_previous_day": (
+            {"mean": round(float(previous.mean()), 3), "max": round(float(previous.max()), 3)}
+            if not previous.empty
+            else None
+        ),
+        "points": points,
+    }
+
+
+def search_logs(data: MonitoringData, start: str, end: str, min_level: str, keyword: str) -> dict:
+    t0, t1 = _parse_window(start, end)
+    logs = data.logs[(data.logs["timestamp"] >= t0) & (data.logs["timestamp"] <= t1)]
+    counts_by_level = logs["level"].value_counts().to_dict()
+
+    logs = logs[logs["level"].map(LEVEL_RANK).fillna(0) >= LEVEL_RANK.get(min_level, 0)]
+    if keyword:
+        logs = logs[logs["message"].str.contains(keyword, case=False, regex=False)]
+
+    # 數字換成 <n> 當作「訊息樣式」，相同樣式的 log 合併計數
+    patterns = logs.assign(pattern=logs["message"].str.replace(r"\d+", "<n>", regex=True))
+    groups = []
+    for (level, service, pattern), g in patterns.groupby(["level", "service", "pattern"]):
+        groups.append(
+            {
+                "level": level,
+                "service": service,
+                "count": len(g),
+                "first_seen": _fmt(g["timestamp"].min()),
+                "last_seen": _fmt(g["timestamp"].max()),
+                "example": g["message"].iloc[0],
+                "_pattern": pattern,
+            }
+        )
+    groups.sort(key=lambda x: (-LEVEL_RANK.get(x["level"], 0), -x["count"]))
+    for g in groups:
+        g.pop("_pattern")
+
+    return {
+        "start": start,
+        "end": end,
+        "total_by_level_in_window": counts_by_level,
+        "matched": int(len(logs)),
+        "patterns": groups[:MAX_LOG_PATTERNS],
+        "truncated": len(groups) > MAX_LOG_PATTERNS,
+    }
+
+
+def list_deployments(data: MonitoringData, start: str, end: str) -> dict:
+    t0, t1 = _parse_window(start, end)
+    found = [d for d in data.deployments if t0 <= pd.Timestamp(d["timestamp"]) <= t1]
+    return {"start": start, "end": end, "deployments": found}
+
+
+def tool_definitions(metric_names: list[str]) -> list[dict]:
+    """給 LLM 看的工具說明。strict=True：保證 LLM 傳來的參數完全符合 schema。"""
+    time_desc = "UTC 時間，格式 YYYY-MM-DD HH:MM:SS"
+    metric_schema = {"type": "string", "enum": metric_names} if metric_names else {"type": "string"}
+    window_props = {
+        "start": {"type": "string", "description": f"開始時間（{time_desc}）"},
+        "end": {"type": "string", "description": f"結束時間（{time_desc}），和 start 相差最多 48 小時"},
+    }
+    return [
+        {
+            "name": "get_metrics",
+            "description": (
+                "查詢某個監控指標在一段時間內的數值。回傳統計摘要、降採樣後的數列（每段的平均與最大值），"
+                "以及前一天同時段的平均與最大值，用來判斷數值是否偏離平常。"
+                "用來確認其他指標在事件期間是否也有變化。"
+            ),
+            "strict": True,
+            "input_schema": {
+                "type": "object",
+                "properties": {"metric": {**metric_schema, "description": "指標名稱"}, **window_props},
+                "required": ["metric", "start", "end"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "search_logs",
+            "description": (
+                "搜尋一段時間內的應用程式 log。相同樣式的訊息會合併並附上次數、首次與最後出現時間。"
+                "min_level 設 WARN 會回傳 WARN 與 ERROR；keyword 留空字串表示不過濾關鍵字。"
+            ),
+            "strict": True,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    **window_props,
+                    "min_level": {"type": "string", "enum": ["INFO", "WARN", "ERROR"]},
+                    "keyword": {"type": "string", "description": "不分大小寫的關鍵字，空字串表示不過濾"},
+                },
+                "required": ["start", "end", "min_level", "keyword"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "list_deployments",
+            "description": "列出一段時間內的部署紀錄（服務、版本、作者、commit、變更說明）。",
+            "strict": True,
+            "input_schema": {
+                "type": "object",
+                "properties": window_props,
+                "required": ["start", "end"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": SUBMIT_REPORT,
+            "description": "調查完成時呼叫，提交事件報告。呼叫後調查即結束。",
+            "strict": True,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "一兩句話說明發生了什麼"},
+                    "probable_cause": {"type": "string", "description": "最可能的原因；證據不足時直說不確定"},
+                    "evidence": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "支持結論的證據，每條都要有具體時間與數值，且來自工具結果",
+                    },
+                    "recommendations": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "建議的處理方式或後續追查方向",
+                    },
+                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                },
+                "required": ["summary", "probable_cause", "evidence", "recommendations", "confidence"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def execute_tool(data: MonitoringData, name: str, tool_input: dict) -> str:
+    """執行工具，回傳 JSON 字串（tool_result 的內容）。參數有問題丟 ToolError。"""
+    if name == "get_metrics":
+        result = get_metrics(data, tool_input["metric"], tool_input["start"], tool_input["end"])
+    elif name == "search_logs":
+        result = search_logs(
+            data, tool_input["start"], tool_input["end"], tool_input["min_level"], tool_input["keyword"]
+        )
+    elif name == "list_deployments":
+        result = list_deployments(data, tool_input["start"], tool_input["end"])
+    else:
+        raise ToolError(f"沒有這個工具：{name}")
+    return json.dumps(result, ensure_ascii=False)
