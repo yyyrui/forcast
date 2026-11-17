@@ -103,7 +103,7 @@ function drawChart(result) {
     { label: "預測值", data: meanData, borderColor: "#2563eb", borderWidth: 2 },
     // fill: "+1" → 把這條線和「下一條」（區間下界）之間塗色，就是陰影帶
     {
-      label: `${pct}% 區間上界`, data: upperData, borderColor: "transparent",
+      label: `${pct}% 預測區間`, data: upperData, borderColor: "transparent",
       backgroundColor: "rgba(37, 99, 235, 0.18)", fill: "+1",
     },
     { label: `${pct}% 區間下界`, data: lowerData, borderColor: "transparent" },
@@ -126,7 +126,12 @@ function drawChart(result) {
         },
         tooltip: {
           callbacks: {
-            label: (ctx) => ctx.parsed.y == null ? null : `${ctx.dataset.label}：${ctx.parsed.y.toFixed(1)}`,
+            label: (ctx) => {
+              if (ctx.parsed.y == null) return null;
+              // 第 3 條線（index 2）圖例叫「預測區間」，但 tooltip 要寫清楚是上界
+              const name = ctx.datasetIndex === 2 ? `${pct}% 區間上界` : ctx.dataset.label;
+              return `${name}：${ctx.parsed.y.toFixed(1)}`;
+            },
           },
         },
       },
