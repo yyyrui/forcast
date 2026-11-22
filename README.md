@@ -88,7 +88,8 @@ forcast/
 │   │   │   └── incidents.py    # 查詢事件與報告、重新調查
 │   │   ├── services/
 │   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
-│   │   │   └── detector.py     # 異常偵測（STL + robust z-score）
+│   │   │   ├── detector.py     # 異常偵測（STL + robust z-score）
+│   │   │   └── evaluation.py   # 對照已知異常算 recall、precision、誤報
 │   │   ├── agent/
 │   │   │   ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
 │   │   │   ├── tools.py        # 查指標、搜尋 log、查部署紀錄、搜尋 runbook
@@ -96,7 +97,7 @@ forcast/
 │   │   │   └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
 │   │   └── rag/
 │   │       └── retriever.py    # runbook 載入、切段、BM25 檢索
-│   ├── tests/                  # pytest：偵測器、CSV、agent 迴圈、檢索評估
+│   ├── tests/                  # pytest：偵測器、偵測評估、CSV、agent 迴圈、檢索評估
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   └── Dockerfile              # API 與 worker 共用
@@ -107,11 +108,14 @@ forcast/
 │   └── Dockerfile
 ├── data/
 │   ├── knowledge/runbooks/     # RAG 知識庫：_TEMPLATE.md + 8 份 runbook
-│   ├── simulated/              # 模擬監控資料：4 個指標、app.log、deployments.json
+│   ├── simulated/              # 模擬監控資料：4 個指標、app.log、deployments.json、labels.json
 │   └── nab/                    # NAB 資料集（不進 Git，用腳本下載）
+├── docs/
+│   └── evaluation.md           # 偵測評估結果（由 scripts/evaluate.py 產生）
 ├── scripts/
 │   ├── generate_simulated_data.py
-│   └── download_nab.py
+│   ├── download_nab.py
+│   └── evaluate.py             # 在 NAB 與模擬資料上評估偵測器
 ├── k8s/                        # 第 3 週
 ├── .github/workflows/          # 第 2 週
 ├── docker-compose.yml
@@ -173,15 +177,26 @@ agent 調查時可以呼叫 `search_runbooks`，搜尋 `data/knowledge/runbooks/
 4. 第二輪：挖掉第一輪的異常點再估一次正常值，避免尖峰滲進季節性
 5. |分數| > 4 的點為異常，相鄰的異常點合併成事件，至少 2 個點才成立
 
-參數用模擬資料（6 個已知事件）與 NAB（Numenta Anomaly Benchmark，8 個已知異常）掃描選定：
+STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的：預設參數在模擬資料上有 34 個誤報、每條序列 11.5 秒，調整後 0 個誤報、約 1 秒。
 
-| 設定 | 模擬資料 | NAB | 每條序列耗時 |
+### 評估結果
+
+`python scripts/evaluate.py` 在兩個有標註的資料集上評估，完整表格（門檻 3～6、三種方法）在 [docs/evaluation.md](docs/evaluation.md)：
+
+- **NAB**（Numenta Anomaly Benchmark）：5 條 AWS 指標，8 個人工標註的異常，共 70 天
+- **模擬資料**：4 條指標，6 個埋入的事件，共 56 天
+
+| 資料集（門檻 4） | recall | precision | 誤報（每條指標每天） |
 | --- | --- | --- | --- |
-| STL 預設參數、單點即成立 | 6/6 抓到，34 個誤報 | 8/8 | 11.5 秒 |
-| seasonal=31 + jump、至少 2 點 | 6/6 抓到，0 個誤報 | 8/8 | 0.6 秒 |
-| 再加上兩輪偵測（目前） | 6/6 抓到，0 個誤報 | 8/8，窗外事件 23 → 19 | 1.3 秒 |
+| NAB | 8/8（100%） | 28% | 0.66 |
+| 模擬資料 | 6/6（100%） | 100% | 0 |
 
-NAB 資料是 AGPL 授權，不放進 Git，需要時執行 `python scripts/download_nab.py`。
+- **門檻為什麼是 4**：這是兩個資料集都還能 100% 抓到的最高門檻。提高到 5，NAB 的誤報降到每天 0.2 次，但兩個資料集各漏 1 個異常。
+- **NAB 的誤報偏多**：照常態假設，|z| > 4 只有約 0.006% 的點會超過，NAB 實際有 4% 的正常點被標成異常。AWS 指標的殘差是厚尾分布，固定的 z 門檻換了資料就不準；用資料本身校準門檻（conformal）是之後的改進方向。
+- **STL 不是在每種資料都比較好**：模擬資料有明顯的每日週期，STL 6/6 全抓到，滾動中位數漏 1 個；NAB 的 AWS 指標週期性弱，滾動中位數的誤報反而較少（每天 0.26 次），但也漏 1 個。
+- **兩輪偵測**：NAB 的誤報從 52 個降到 46 個，模擬資料的正常點誤標率從 0.22% 降到 0.09%。
+
+評分是簡化版：已知異常的時間窗和偵測事件有重疊就算抓到，不是 NAB 官方計分。NAB 資料是 AGPL 授權，不放進 Git，需要時執行 `python scripts/download_nab.py`。
 
 ## API
 
