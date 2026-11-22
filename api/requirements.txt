@@ -6,3 +6,4 @@ pymongo==4.20.0
 statsmodels==0.15.0
 redis==8.1.0
 anthropic==2.9.0
+rank-bm25==0.2.2

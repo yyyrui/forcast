@@ -26,6 +26,13 @@ class Settings:
     llm_model: str
     # 同一個事件的報告在 Redis 保留多久，避免重複呼叫 LLM 花錢
     report_cache_ttl_seconds: int
+    # RAG：agent 調查時能不能搜尋 runbook 知識庫。關掉可以比較「有沒有知識庫」報告差在哪
+    rag_enabled: bool
+
+    @property
+    def runbook_dir(self) -> Path:
+        """runbook 知識庫的資料夾（每份 runbook 一個 Markdown 檔）。"""
+        return self.data_dir / "knowledge" / "runbooks"
 
     @property
     def use_mock_llm(self) -> bool:
@@ -48,6 +55,7 @@ def load_settings() -> Settings:
         # 開發階段用便宜的小模型；正式要更好的推理品質可改成 claude-sonnet-5-5 等
         llm_model=os.getenv("LLM_MODEL", "claude-haiku-5-5"),
         report_cache_ttl_seconds=int(os.getenv("REPORT_CACHE_TTL_SECONDS", str(7 * 24 * 3600))),
+        rag_enabled=os.getenv("RAG_ENABLED", "true").strip().lower() in ("1", "true", "yes"),
     )
 
 
