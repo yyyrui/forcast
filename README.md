@@ -12,6 +12,7 @@
 
 - 上傳指標 CSV（`timestamp`、`value`），或一鍵載入內建的模擬監控資料
 - 統計方法偵測異常，圖上標出異常點與「正常該有的值」
+- 規則式部署關聯：事件開始前 15 分鐘內有部署，就標出那個版本與「部署後幾分鐘開始異常」（只代表時間吻合，不代表因果）
 - 每個異常事件自動交給 AI agent 調查，前端即時顯示調查狀態
 - agent 的報告包含：摘要、可能原因、證據（具體時間與數值）、建議處理、信心程度、參考的 runbook，以及它呼叫了哪些工具
 - agent 可以搜尋 runbook 知識庫（RAG），用團隊的確認步驟與處理方式寫建議；`RAG_ENABLED=false` 可關掉來比較
@@ -47,7 +48,7 @@ GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
 
 1. 前端送出 `POST /api/detections`，Nginx 轉給 API
 2. API 從 MongoDB 讀資料，用 STL + robust z-score 偵測異常（約 1 秒，同步完成）
-3. 每個事件寫進 MongoDB（狀態 `queued`），事件 ID 丟進 Redis 佇列，API 立刻回應
+3. 每個事件用規則標出相關部署，寫進 MongoDB（狀態 `queued`），事件 ID 丟進 Redis 佇列，API 立刻回應
 4. worker 從佇列取出事件，先查 Redis 有沒有同一事件的報告；沒有就啟動 agent
 5. agent 呼叫 Claude，Claude 決定要查哪些工具；我們執行工具、把結果送回去，直到它呼叫 `submit_report`。通常先查指標、log、部署紀錄，再用錯誤 log 的內容搜尋 runbook
 6. 報告寫回 MongoDB 與 Redis，前端輪詢 `GET /api/incidents` 看到狀態變成「完成」
@@ -89,6 +90,7 @@ forcast/
 │   │   ├── services/
 │   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
 │   │   │   ├── detector.py     # 異常偵測（STL + robust z-score）
+│   │   │   ├── deployments.py  # 部署紀錄與規則式部署關聯
 │   │   │   └── evaluation.py   # 對照已知異常算 recall、precision、誤報
 │   │   ├── agent/
 │   │   │   ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
@@ -207,7 +209,7 @@ STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的�
 | POST | `/datasets` | 上傳 CSV，回傳 `dataset_id` |
 | POST | `/datasets/samples/{name}` | 載入內建範例 |
 | POST | `/detections` | 偵測異常，事件排入調查佇列 |
-| GET | `/incidents` | 列出事件（可用 `dataset_id` 篩選） |
+| GET | `/incidents` | 列出事件與規則找到的相關部署（可用 `dataset_id` 篩選） |
 | GET | `/incidents/{id}` | 單一事件與完整報告 |
 | POST | `/incidents/{id}/investigate` | 重新調查（略過報告快取） |
 
@@ -235,6 +237,7 @@ pytest
 ## 設計決策
 
 - **為什麼偵測不交給 LLM**：見上面「設計原則」。統計方法結果可重現、可以用已知異常評估；LLM 每次回答可能不同，也說不出門檻在哪。
+- **為什麼部署關聯用規則，不交給 agent**：「事件前 15 分鐘內有部署」結果可重現、說得出依據，也不花 LLM 費用。限制是它只代表時間吻合，不代表因果：部署剛好和流量活動同時發生，規則一樣會標上，所以前端寫明「只代表時間吻合」，判斷因果交給人或 agent 報告。
 - **為什麼 agent 自己寫迴圈，不用 LangChain**：只有 3 個工具，官方 SDK 的 tool use 就夠用。迴圈約 60 行，每一步都看得到，出問題時好查。
 - **為什麼 RAG 用 BM25，不用向量資料庫**：runbook 只有十幾份，查詢多半是錯誤訊息這種精確字詞，關鍵字檢索就夠準，也不需要另外的服務或 embedding API key；知識庫打包進 image，改 runbook 和改程式碼一樣要過 CI。
 - **為什麼 Redis 從快取改成佇列**：預測服務的計算不到 1 秒，快取的價值有限；agent 一次要幾秒到幾十秒，必須放到背景。Redis 同時保留「報告快取」的角色，避免同一事件重複花 LLM 費用。
