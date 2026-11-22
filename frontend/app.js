@@ -190,11 +190,17 @@ async function loadIncidents() {
   }
 }
 
+// 規則找到的相關部署（事件前 15 分鐘內）：只代表時間吻合，不代表因果
+function deploymentText(d) {
+  if (!d) return "—";
+  return `${d.service} ${d.version}（部署後 ${d.minutes_after_deploy} 分鐘）`;
+}
+
 function renderIncidents(items) {
   const body = $("incident-body");
   body.innerHTML = "";
   if (items.length === 0) {
-    body.innerHTML = '<tr><td colspan="6" class="hint">沒有事件</td></tr>';
+    body.innerHTML = '<tr><td colspan="7" class="hint">沒有事件</td></tr>';
     return;
   }
   for (const item of items) {
@@ -205,6 +211,7 @@ function renderIncidents(items) {
       el("td", item.metric),
       el("td", `${item.direction === "spike" ? "↑ 升高" : "↓ 下降"}  ${item.peak_value.toFixed(1)}（正常 ${item.expected.toFixed(1)}）`),
       el("td", item.score.toFixed(1)),
+      el("td", deploymentText(item.related_deployment)),
     );
     const statusTd = document.createElement("td");
     statusTd.append(el("span", STATUS_TEXT[item.status] ?? item.status, "badge " + item.status));
@@ -249,6 +256,13 @@ async function showReport(incidentId) {
   } else if (inc.report) {
     const r = inc.report;
     body.append(el("p", r.summary));
+
+    if (inc.related_deployment) {
+      const d = inc.related_deployment;
+      body.append(
+        el("p", `相關部署（規則：事件前 15 分鐘內）：${deploymentText(d)}，${d.description}。只代表時間吻合，不代表因果。`, "meta"),
+      );
+    }
 
     body.append(el("h3", "可能原因"));
     const cause = el("p", r.probable_cause + " ");
