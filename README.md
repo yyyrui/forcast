@@ -1,8 +1,8 @@
 # AIOps 事件調查平台（AIOps Incident Investigator）
 
-監控指標出現異常時，由 AI agent 自動查詢同時段的其他指標、錯誤 log 與部署紀錄，寫出一份「可能原因、證據、建議處理」的事件報告，取代工程師半夜爬 log 的第一輪調查。
+監控指標出現異常時，由 AI agent 自動查詢同時段的其他指標、錯誤 log 與部署紀錄，並搜尋團隊的維運手冊（runbook），寫出一份「可能原因、證據、建議處理」的事件報告，取代工程師半夜爬 log 的第一輪調查。
 
-後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，背景任務透過 Redis 佇列交給 worker 執行。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
+後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，runbook 檢索（RAG）用 BM25，背景任務透過 Redis 佇列交給 worker 執行。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
 
 > 這個專案一開始是需求預測服務（ETS 預測 + 80% 區間），之後重構成 AIOps。因為模型、API、基礎設施從一開始就分開，重構時只換掉偵測與調查的部分，Docker、MongoDB、部署方式都沿用。過程見 Git 紀錄。
 
@@ -13,7 +13,8 @@
 - 上傳指標 CSV（`timestamp`、`value`），或一鍵載入內建的模擬監控資料
 - 統計方法偵測異常，圖上標出異常點與「正常該有的值」
 - 每個異常事件自動交給 AI agent 調查，前端即時顯示調查狀態
-- agent 的報告包含：摘要、可能原因、證據（具體時間與數值）、建議處理、信心程度，以及它呼叫了哪些工具
+- agent 的報告包含：摘要、可能原因、證據（具體時間與數值）、建議處理、信心程度、參考的 runbook，以及它呼叫了哪些工具
+- agent 可以搜尋 runbook 知識庫（RAG），用團隊的確認步驟與處理方式寫建議；`RAG_ENABLED=false` 可關掉來比較
 - 同一個事件的報告存在 Redis，重新上傳同樣的資料不會重複呼叫 LLM
 - 沒有 API key 時自動改用 mock LLM，照樣能跑完整個流程
 
@@ -34,7 +35,8 @@
                                   worker ◄───────────┘  取出任務
                                     │
                                     ├──> agent ──> Claude API（tool use）
-                                    │      └──> 工具：查指標、搜尋 log、查部署紀錄
+                                    │      ├──> 工具：查指標、搜尋 log、查部署紀錄
+                                    │      └──> 工具：搜尋 runbook（RAG，BM25 索引在 worker 記憶體裡）
                                     └──> 報告寫回 MongoDB
 
 GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
@@ -47,7 +49,7 @@ GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
 2. API 從 MongoDB 讀資料，用 STL + robust z-score 偵測異常（約 1 秒，同步完成）
 3. 每個事件寫進 MongoDB（狀態 `queued`），事件 ID 丟進 Redis 佇列，API 立刻回應
 4. worker 從佇列取出事件，先查 Redis 有沒有同一事件的報告；沒有就啟動 agent
-5. agent 呼叫 Claude，Claude 決定要查哪些工具；我們執行工具、把結果送回去，直到它呼叫 `submit_report`
+5. agent 呼叫 Claude，Claude 決定要查哪些工具；我們執行工具、把結果送回去，直到它呼叫 `submit_report`。通常先查指標、log、部署紀錄，再用錯誤 log 的內容搜尋 runbook
 6. 報告寫回 MongoDB 與 Redis，前端輪詢 `GET /api/incidents` 看到狀態變成「完成」
 
 為什麼要佇列：agent 呼叫 LLM 一次要幾秒到幾十秒，一次偵測可能有好幾個事件，不能讓 API 卡著等。
@@ -59,6 +61,7 @@ GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
 | 後端 API | FastAPI、Pydantic |
 | 異常偵測 | statsmodels STL + robust z-score |
 | AI agent | Anthropic Python SDK（tool use，自己寫迴圈），預設模型 `claude-haiku-5-5` |
+| RAG 知識庫 | Markdown runbook（固定模板）+ rank-bm25 關鍵字檢索 |
 | 背景任務 | Redis list 佇列 + worker（和 API 共用同一個 image） |
 | 前端 | HTML、JavaScript、Chart.js、Nginx |
 | 資料庫 | MongoDB |
@@ -86,12 +89,14 @@ forcast/
 │   │   ├── services/
 │   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
 │   │   │   └── detector.py     # 異常偵測（STL + robust z-score）
-│   │   └── agent/
-│   │       ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
-│   │       ├── tools.py        # 查指標、搜尋 log、查部署紀錄
-│   │       ├── prompts.py      # 系統提示詞
-│   │       └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
-│   ├── tests/                  # pytest：偵測器、CSV、agent 迴圈
+│   │   ├── agent/
+│   │   │   ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
+│   │   │   ├── tools.py        # 查指標、搜尋 log、查部署紀錄、搜尋 runbook
+│   │   │   ├── prompts.py      # 系統提示詞
+│   │   │   └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
+│   │   └── rag/
+│   │       └── retriever.py    # runbook 載入、切段、BM25 檢索
+│   ├── tests/                  # pytest：偵測器、CSV、agent 迴圈、檢索評估
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   └── Dockerfile              # API 與 worker 共用
@@ -101,6 +106,7 @@ forcast/
 │   ├── default.conf.template   # Nginx 設定範本（靜態檔 + 把 /api 轉給後端）
 │   └── Dockerfile
 ├── data/
+│   ├── knowledge/runbooks/     # RAG 知識庫：_TEMPLATE.md + 8 份 runbook
 │   ├── simulated/              # 模擬監控資料：4 個指標、app.log、deployments.json
 │   └── nab/                    # NAB 資料集（不進 Git，用腳本下載）
 ├── scripts/
@@ -154,6 +160,30 @@ LLM_MODEL=claude-haiku-5-5     # 開發用便宜的小模型；要更好的推�
 | 10-07 03:10 | 只有 CPU 飆高，流量正常 | 凌晨報表匯出，資料量是平常的 30 倍 |
 
 部署紀錄裡也有兩筆「部署後沒有出事」的正常部署：agent 不能看到部署就認定是原因。
+
+## 知識庫（RAG）
+
+agent 調查時可以呼叫 `search_runbooks` 搜尋 `data/knowledge/runbooks/` 的維運手冊。每份 runbook 用同一個模板（`_TEMPLATE.md`）：開頭是標題、相關服務、指標、關鍵字，內容固定分成「症狀、常見原因、確認步驟、處理方式」四段。
+
+| runbook | 用途 |
+| --- | --- |
+| `rb-conn-pool-exhaustion` | 下游連線池耗盡（對應事件 10-06） |
+| `rb-traffic-surge` | 流量暴增（對應事件 10-05） |
+| `rb-batch-job-cpu` | 排程批次作業吃 CPU（對應事件 10-07） |
+| `rb-deploy-regression` | 部署後異常的判斷與回滾流程 |
+| `rb-slow-query`、`rb-redis-memory-full`、`rb-disk-full`、`rb-tls-cert-expired` | 干擾用，檢驗檢索會不會找錯 |
+
+runbook 只寫通用的判斷與處理方式，不寫模擬事件的答案；原因仍然要由指標、log、部署紀錄證明，runbook 提供的是確認步驟與處理建議。
+
+檢索流程：
+1. worker 啟動時讀進所有 runbook，依 `##` 切成段落（8 份共 32 段）
+2. 斷詞：英文取單字，中文每兩個字切一段（不需要 jieba 等斷詞套件）；標題與關鍵字加進每一段的索引
+3. 用 BM25 打分，回傳最相關的 3 段給 agent
+4. 報告的 `references` 只能填知識庫裡存在的 id（strict schema 的 enum），迴圈再過濾掉這次調查沒有實際查到的
+
+檢索評估（`tests/test_retriever.py`）：12 個 agent 可能會用的查詢（英文 log 原文與中文現象描述都有），正確的 runbook 全部排在前 3 名，第 1 名正確率門檻 90%。改 runbook 時跑這組測試，確認檢索品質沒有變差。
+
+新增 runbook：複製 `_TEMPLATE.md`、改檔名（檔名就是 id）、填內容，再跑 `pytest tests/test_retriever.py`。報告快取的 key 包含知識庫版本，runbook 改了不會拿到舊報告。
 
 ## 偵測方法與評估
 
@@ -211,6 +241,9 @@ pytest
 
 - **為什麼偵測不交給 LLM**：見上面「設計原則」。統計方法結果可重現、可以用已知異常評估；LLM 每次回答可能不同，也說不出門檻在哪。
 - **為什麼 agent 自己寫迴圈，不用 LangChain**：只有 3 個工具，官方 SDK 的 tool use 就夠用。迴圈約 60 行，每一步都看得到，出問題時好查。
+- **為什麼 RAG 用 BM25，不用向量資料庫**：知識庫只有十幾份文件，不值得為它多架一個服務；SRE 的查詢多半是精確字詞（錯誤訊息、服務名稱），關鍵字比對就很準；不需要 embedding 的 API key，CI 與 mock 照樣能跑。檢索包在 `retriever.py` 裡，之後要換向量檢索只改這個檔案。
+- **為什麼 RAG 做成 agent 的工具，而不是調查前先查好塞進提示詞**：最好的搜尋關鍵字是錯誤 log 的內容，agent 要先看過 log 才知道要搜什麼。
+- **為什麼知識庫打包進 image**：改 runbook 跟改程式碼一樣要經過 CI 的檢索評估，版本也跟著 image 走；不需要另外的儲存服務，K8s 上也不用多設定。
 - **為什麼 Redis 從快取改成佇列**：預測服務的計算不到 1 秒，快取的價值有限；agent 一次要幾秒到幾十秒，必須放到背景。Redis 同時保留「報告快取」的角色，避免同一事件重複花 LLM 費用。
 - **為什麼 worker 和 API 共用同一個 image**：兩者永遠是同一版程式碼，K8s 上可以各自調整副本數。
 - **為什麼要有 mock LLM**：CI 每次跑都呼叫真的 API 會花錢，結果也不固定；沒有 API key 的人也能照 README 跑起來看到完整流程。mock 走同樣的迴圈與工具，測試才有意義。
@@ -232,6 +265,8 @@ pytest
 
 ## 未來工作
 
+- 事件記憶：調查完成的報告也存進知識庫，agent 可以搜尋「以前類似的事件怎麼處理」
+- 檢索改成向量檢索或 BM25 + 向量混合；搜尋結果依 runbook 分組，避免前幾名都來自同一份
 - 部署紀錄改接自己的 GitHub Actions 紀錄，log 改接 Loki、指標改接 Prometheus
 - 可靠佇列：改用 `BLMOVE` 把任務移到處理中清單，worker 當掉時任務不會遺失
 - 用 prompt caching 降低多回合調查的輸入 token 費用

@@ -265,6 +265,14 @@ async function showReport(incidentId) {
     for (const e of r.recommendations) rec.append(el("li", e));
     body.append(rec);
 
+    // RAG：agent 參考了哪些 runbook（加上知識庫之前的舊報告沒有這個欄位）
+    if (r.references?.length) {
+      body.append(el("h3", "參考的 Runbook"));
+      const refs = document.createElement("ul");
+      for (const ref of r.references) refs.append(el("li", `${ref.title}（${ref.doc_id}）`));
+      body.append(refs);
+    }
+
     const meta = [
       `模型：${r.model}`,
       `工具呼叫 ${r.tool_calls.length} 次`,

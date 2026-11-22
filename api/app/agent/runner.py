@@ -8,13 +8,23 @@
 
 client 由外部傳入（依賴注入）：正式環境是 anthropic.Anthropic()，
 測試與沒有 API key 時是 MockAnthropic，迴圈本身的程式碼完全一樣。
+retriever 也是外部傳入：傳 None 就是「沒有知識庫」的模式，用來比較 RAG 的效果。
 """
 
+import json
 import logging
 from datetime import UTC, datetime
 
-from app.agent.prompts import SYSTEM_PROMPT, build_incident_message
-from app.agent.tools import SUBMIT_REPORT, MonitoringData, ToolError, execute_tool, tool_definitions
+from app.agent.prompts import build_incident_message, build_system_prompt
+from app.agent.tools import (
+    SEARCH_RUNBOOKS,
+    SUBMIT_REPORT,
+    MonitoringData,
+    ToolError,
+    execute_tool,
+    tool_definitions,
+)
+from app.rag.retriever import RunbookRetriever
 
 logger = logging.getLogger(__name__)
 
@@ -26,18 +36,26 @@ class InvestigationError(RuntimeError):
     """agent 沒有產出報告（拒絕回應、超過回合數等）。"""
 
 
-def investigate(incident: dict, client, model: str, data: MonitoringData) -> dict:
+def investigate(
+    incident: dict,
+    client,
+    model: str,
+    data: MonitoringData,
+    retriever: RunbookRetriever | None = None,
+) -> dict:
     """調查一個事件，回傳報告（dict，欄位對應 schemas.Report）。"""
-    tools = tool_definitions(data.metric_names())
+    tools = tool_definitions(data.metric_names(), retriever.doc_ids() if retriever else None)
+    system = build_system_prompt(rag_enabled=retriever is not None)
     messages: list[dict] = [{"role": "user", "content": build_incident_message(incident, data)}]
     tool_calls: list[dict] = []
+    retrieved: set[str] = set()  # 這次調查中 search_runbooks 真的回傳過的 runbook id
     input_tokens = output_tokens = 0
 
     for turn in range(1, MAX_TURNS + 1):
         response = client.messages.create(
             model=model,
             max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
+            system=system,
             tools=tools,
             messages=messages,
         )
@@ -68,12 +86,16 @@ def investigate(incident: dict, client, model: str, data: MonitoringData) -> dic
 
             if block.name == SUBMIT_REPORT:
                 report = dict(block.input)
+                # 只保留這次真的查到過的 runbook：schema 的 enum 只保證 id 存在，
+                # 不保證 LLM 讀過內容。dict.fromkeys 去掉重複、保留順序
+                cited = [d for d in dict.fromkeys(report.get("references", [])) if d in retrieved]
                 return {
                     "summary": report["summary"],
                     "probable_cause": report["probable_cause"],
                     "evidence": list(report["evidence"]),
                     "recommendations": list(report["recommendations"]),
                     "confidence": report["confidence"],
+                    "references": [{"doc_id": d, "title": retriever.titles[d]} for d in cited],
                     "model": model,
                     "tool_calls": tool_calls,
                     "input_tokens": input_tokens,
@@ -82,8 +104,10 @@ def investigate(incident: dict, client, model: str, data: MonitoringData) -> dic
                 }
 
             try:
-                content = execute_tool(data, block.name, block.input)
+                content = execute_tool(data, block.name, block.input, retriever)
                 is_error = False
+                if block.name == SEARCH_RUNBOOKS:
+                    retrieved.update(r["doc_id"] for r in json.loads(content)["results"])
             except ToolError as exc:
                 # 參數錯誤回給 LLM（is_error=True），讓它自己修正後重試，而不是整個調查失敗
                 content = f"錯誤：{exc}"

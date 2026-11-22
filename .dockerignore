@@ -4,5 +4,6 @@
 !api/requirements.txt
 !api/app/
 !data/simulated/
+!data/knowledge/
 **/__pycache__
 **/*.pyc

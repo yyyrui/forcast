@@ -7,6 +7,10 @@
 - 指標：降採樣成最多 36 段，附上「前一天同時段」當比較基準
 - log：數字換成 <n> 後依訊息樣式分組計數，100 筆同樣的錯誤只佔一行
 - 時間窗最多 48 小時，避免 agent 一次把所有資料拉進來
+- runbook：一次只回傳最相關的 3 段，每段最多 600 字
+
+RAG：search_runbooks 讓 agent 搜尋團隊的維運手冊（runbook）。知識庫關閉時（retriever 為 None），
+這個工具與報告的 references 欄位都不會出現在給 LLM 的工具清單裡。
 """
 
 import json
@@ -17,14 +21,18 @@ import numpy as np
 import pandas as pd
 
 from app.config import settings
+from app.rag.retriever import RunbookRetriever
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 MAX_WINDOW = pd.Timedelta(hours=48)
 MAX_METRIC_BINS = 36
 MAX_LOG_PATTERNS = 20
 LEVEL_RANK = {"INFO": 0, "WARN": 1, "ERROR": 2}
+RUNBOOK_TOP_K = 3
+MAX_RUNBOOK_CHARS = 600
 
 SUBMIT_REPORT = "submit_report"
+SEARCH_RUNBOOKS = "search_runbooks"
 
 
 class ToolError(ValueError):
@@ -171,14 +179,82 @@ def list_deployments(data: MonitoringData, start: str, end: str) -> dict:
     return {"start": start, "end": end, "deployments": found}
 
 
-def tool_definitions(metric_names: list[str]) -> list[dict]:
-    """給 LLM 看的工具說明。strict=True：保證 LLM 傳來的參數完全符合 schema。"""
+def search_runbooks(retriever: RunbookRetriever, query: str) -> dict:
+    query = query.strip()
+    if not query:
+        raise ToolError("query 不能是空字串，請用錯誤訊息或現象的關鍵字搜尋")
+    hits = retriever.search(query, top_k=RUNBOOK_TOP_K)
+    result = {
+        "query": query,
+        "results": [
+            {
+                "doc_id": hit.chunk.doc_id,
+                "title": hit.chunk.title,
+                "section": hit.chunk.section,
+                "score": hit.score,
+                "text": hit.chunk.text[:MAX_RUNBOOK_CHARS],
+            }
+            for hit in hits
+        ],
+    }
+    if not hits:
+        result["message"] = "知識庫裡沒有相關的 runbook，可以換個關鍵字（英文 log 原文或中文現象）再試一次"
+    return result
+
+
+def tool_definitions(metric_names: list[str], runbook_ids: list[str] | None = None) -> list[dict]:
+    """給 LLM 看的工具說明。strict=True：保證 LLM 傳來的參數完全符合 schema。
+
+    runbook_ids 有值時（知識庫開啟）才加上 search_runbooks，
+    並在 submit_report 加上 references 欄位，值只能是這些 id（enum），LLM 編不出不存在的 runbook。
+    """
     time_desc = "UTC 時間，格式 YYYY-MM-DD HH:MM:SS"
     metric_schema = {"type": "string", "enum": metric_names} if metric_names else {"type": "string"}
     window_props = {
         "start": {"type": "string", "description": f"開始時間（{time_desc}）"},
         "end": {"type": "string", "description": f"結束時間（{time_desc}），和 start 相差最多 48 小時"},
     }
+    report_props = {
+        "summary": {"type": "string", "description": "一兩句話說明發生了什麼"},
+        "probable_cause": {"type": "string", "description": "最可能的原因；證據不足時直說不確定"},
+        "evidence": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "支持結論的證據，每條都要有具體時間與數值，且來自指標、log 或部署紀錄的工具結果",
+        },
+        "recommendations": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "建議的處理方式或後續追查方向",
+        },
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+    }
+    rag_tools = []
+    if runbook_ids:
+        report_props["references"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": runbook_ids},
+            "description": "報告有參考到的 runbook id，只能填這次用 search_runbooks 查到的；沒有參考就給空陣列",
+        }
+        rag_tools.append(
+            {
+                "name": SEARCH_RUNBOOKS,
+                "description": (
+                    "搜尋團隊的維運手冊（runbook）知識庫，內容是各類問題的症狀、常見原因、確認步驟與處理方式。"
+                    f"回傳最相關的 {RUNBOOK_TOP_K} 段。用 log 的錯誤訊息原文或現象描述當關鍵字，中英文都可以，"
+                    "例如 'Timeout acquiring connection from pool' 或「CPU 飆高 流量正常」。"
+                    "runbook 是通用手冊，不是這次事件的證據。"
+                ),
+                "strict": True,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "搜尋關鍵字"}},
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            }
+        )
+
     return [
         {
             "name": "get_metrics",
@@ -224,36 +300,29 @@ def tool_definitions(metric_names: list[str]) -> list[dict]:
                 "additionalProperties": False,
             },
         },
+        *rag_tools,
         {
             "name": SUBMIT_REPORT,
             "description": "調查完成時呼叫，提交事件報告。呼叫後調查即結束。",
             "strict": True,
             "input_schema": {
                 "type": "object",
-                "properties": {
-                    "summary": {"type": "string", "description": "一兩句話說明發生了什麼"},
-                    "probable_cause": {"type": "string", "description": "最可能的原因；證據不足時直說不確定"},
-                    "evidence": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "支持結論的證據，每條都要有具體時間與數值，且來自工具結果",
-                    },
-                    "recommendations": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "建議的處理方式或後續追查方向",
-                    },
-                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-                },
-                "required": ["summary", "probable_cause", "evidence", "recommendations", "confidence"],
+                "properties": report_props,
+                "required": list(report_props),
                 "additionalProperties": False,
             },
         },
     ]
 
 
-def execute_tool(data: MonitoringData, name: str, tool_input: dict) -> str:
+def execute_tool(
+    data: MonitoringData, name: str, tool_input: dict, retriever: RunbookRetriever | None = None
+) -> str:
     """執行工具，回傳 JSON 字串（tool_result 的內容）。參數有問題丟 ToolError。"""
+    if name == SEARCH_RUNBOOKS:
+        if retriever is None:
+            raise ToolError("知識庫沒有啟用，不能搜尋 runbook")
+        return json.dumps(search_runbooks(retriever, tool_input["query"]), ensure_ascii=False)
     if name == "get_metrics":
         result = get_metrics(data, tool_input["metric"], tool_input["start"], tool_input["end"])
     elif name == "search_logs":

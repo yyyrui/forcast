@@ -41,12 +41,21 @@ class ToolCall(BaseModel):
     input: dict
 
 
+class Reference(BaseModel):
+    doc_id: str = Field(description="runbook id，也就是 data/knowledge/runbooks/ 底下的檔名")
+    title: str
+
+
 class Report(BaseModel):
     summary: str
     probable_cause: str
     evidence: list[str]
     recommendations: list[str]
     confidence: Literal["low", "medium", "high"]
+    # 預設空清單：加上 RAG 之前產生的舊報告（MongoDB、Redis 裡的）沒有這個欄位，讀出來才不會出錯
+    references: list[Reference] = Field(
+        default_factory=list, description="報告參考的 runbook，只會包含調查過程中實際查到的"
+    )
     model: str = Field(description="產生報告的模型；mock 表示沒有呼叫 LLM")
     tool_calls: list[ToolCall] = Field(description="agent 調查過程呼叫了哪些工具，方便檢查它的推理依據")
     input_tokens: int = 0
