@@ -141,7 +141,7 @@ def main() -> None:
 
     report = build_report(datasets, skipped, time.monotonic() - started)
     OUT.parent.mkdir(exist_ok=True)
-    OUT.write_text(report, encoding="utf-8")
+    OUT.write_text(report, encoding="utf-8", newline="\n")  # Windows 上也寫 LF，和 .gitattributes 一致
     print(report)
     print(f"已寫入 {OUT.relative_to(ROOT)}")
 
