@@ -2,7 +2,7 @@
 
 流程：
 1. 從 MongoDB 讀資料集，用統計方法偵測異常（快，同步完成）
-2. 每個異常事件寫進 MongoDB（狀態 queued）
+2. 每個異常事件用規則標出相關部署（事件前 15 分鐘內），寫進 MongoDB（狀態 queued）
 3. 把事件 ID 丟進 Redis 佇列，立刻回應；agent 由 worker 在背景執行
 前端拿到回應後就能先畫圖，再輪詢 GET /incidents 看報告是否完成。
 """
@@ -21,6 +21,7 @@ from app.cache import TaskQueue, get_queue
 from app.db import DATASETS, DETECTIONS, INCIDENTS, get_db
 from app.schemas import DetectionOut, DetectionRequest, IncidentSummary, SeriesPoint
 from app.services import detector
+from app.services.deployments import get_deployments, related_deployment
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["detections"])
@@ -42,6 +43,7 @@ def create_detection(
     req: DetectionRequest,
     db: Database = Depends(get_db),
     queue: TaskQueue = Depends(get_queue),
+    deployments: list[dict] = Depends(get_deployments),
 ) -> DetectionOut:
     dataset = db[DATASETS].find_one({"_id": req.dataset_id})
     if dataset is None:
@@ -71,6 +73,7 @@ def create_detection(
             "score": inc.score,
             "direction": inc.direction,
             "points": inc.points,
+            "related_deployment": related_deployment(deployments, inc.start),
             "status": "queued",
             "report": None,
             "error": None,
