@@ -1,6 +1,7 @@
 """系統提示詞與事件描述。
 
 系統提示詞固定不變（不放時間戳等會變的內容），之後要做 prompt caching 時前綴才會一致。
+RAG 開啟時在後面接上 RAG_GUIDANCE：兩種模式各自都是固定字串，一樣可以快取。
 """
 
 import json
@@ -25,6 +26,19 @@ SYSTEM_PROMPT = """你是值班的 SRE 調查員。監控系統已經用統計�
 - confidence：high（多個獨立證據指向同一原因）、medium（有合理證據但未完全確認）、low（證據不足）
 
 所有時間都是 UTC。"""
+
+RAG_GUIDANCE = """
+
+知識庫（runbook）：
+- search_runbooks 可以搜尋團隊的維運手冊，內容是各類問題的症狀、常見原因、確認步驟與處理方式。
+- 看到錯誤或警告 log、或心中有懷疑的原因時，用 log 的錯誤訊息原文或現象描述去搜尋。
+- runbook 是通用手冊，不是這次事件的證據：原因仍然要由指標、log、部署紀錄證明，evidence 不可以引用 runbook 的內容。
+- 用 runbook 的確認步驟檢查你的推論有沒有漏掉什麼，recommendations 參考它的處理方式。
+- references 填你實際查到、而且報告有參考到的 runbook id；沒有參考就給空陣列。"""
+
+
+def build_system_prompt(rag_enabled: bool) -> str:
+    return SYSTEM_PROMPT + RAG_GUIDANCE if rag_enabled else SYSTEM_PROMPT
 
 
 def build_incident_message(incident: dict, data: MonitoringData) -> str:
