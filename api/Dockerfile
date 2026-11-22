@@ -18,6 +18,8 @@ RUN pip install -r requirements.txt
 
 # agent 調查時讀取的模擬監控資料（指標、log、部署紀錄）
 COPY data/simulated ./data/simulated
+# RAG 知識庫（runbook）跟著 image 走：改 runbook = 新版 image，和程式碼一樣經過 CI 測試才上線
+COPY data/knowledge ./data/knowledge
 COPY api/app ./app
 
 # 不用 root 跑服務，降低容器被攻破時的影響範圍（第 2 週 Trivy 掃描也會看這點）

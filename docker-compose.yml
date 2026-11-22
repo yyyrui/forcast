@@ -3,6 +3,7 @@
 #   frontend (Nginx) → api (FastAPI) → mongo（資料集、事件、報告）
 #                                     → redis（調查任務佇列、報告快取）
 #                      worker ← redis 佇列：取出任務 → agent 呼叫 LLM 調查 → 報告寫回 mongo
+#                        └─ agent 可搜尋 runbook 知識庫（RAG，打包在 image 裡，不需要另外的服務）
 #
 # 帳號密碼與 API key 從同目錄的 .env 讀取（先 cp .env.example .env）
 
@@ -16,6 +17,8 @@ x-app-env: &app-env
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
   LLM_PROVIDER: ${LLM_PROVIDER:-auto}
   LLM_MODEL: ${LLM_MODEL:-claude-haiku-5-5}
+  # RAG：agent 調查時可以搜尋 data/knowledge/runbooks 的維運手冊；設 false 用來比較沒有知識庫時的報告
+  RAG_ENABLED: ${RAG_ENABLED:-true}
 
 services:
   mongo:
