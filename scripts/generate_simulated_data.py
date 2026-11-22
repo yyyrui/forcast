@@ -9,6 +9,10 @@
   C. 10-05 12:00 行銷推播 → 流量暴增，CPU 跟著升高（不是故障）
 
 所有時間都是 UTC。執行：python scripts/generate_simulated_data.py
+
+每個指標受哪些事件影響（評估用的標準答案）寫在 data/simulated/labels.json：
+A 影響延遲與錯誤率；B 只影響 CPU；C 影響流量、CPU，延遲也跟著流量小幅上升（latency = 120 + 0.1 × rps）。
+改了下面 INCIDENT_A / B / C 的時段，要一起改 labels.json。
 """
 
 import csv
