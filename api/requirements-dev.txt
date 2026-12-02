@@ -1,3 +1,7 @@
 # 開發與測試用的套件（不進正式 image）
 -r requirements.txt
 pytest==9.2.0
+pytest-cov==7.1.0  # 覆蓋率，CI 低於門檻就失敗
+ruff==0.17.6       # lint 與排版，設定在 repo 根目錄的 ruff.toml
+mongomock==4.3.0   # 測試用的假 MongoDB（記憶體裡）
+fakeredis==2.41.0  # 測試用的假 Redis（記憶體裡）

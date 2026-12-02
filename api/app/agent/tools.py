@@ -22,6 +22,7 @@ import pandas as pd
 
 from app.config import settings
 from app.rag.retriever import RunbookRetriever
+from app.services.deployments import load_deployments
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 MAX_WINDOW = pd.Timedelta(hours=48)
@@ -56,8 +57,8 @@ class MonitoringData:
         else:
             self.logs = pd.DataFrame(columns=["timestamp", "level", "service", "message"])
 
-        deploy_path = base / "deployments.json"
-        self.deployments = json.loads(deploy_path.read_text()) if deploy_path.exists() else []
+        # 和規則式部署關聯用同一個讀取函式：之後改讀 K8s 版本歷史時只改一個地方
+        self.deployments = load_deployments(base / "deployments.json")
 
     def metric_names(self) -> list[str]:
         return list(self.metrics)
@@ -315,9 +316,7 @@ def tool_definitions(metric_names: list[str], runbook_ids: list[str] | None = No
     ]
 
 
-def execute_tool(
-    data: MonitoringData, name: str, tool_input: dict, retriever: RunbookRetriever | None = None
-) -> str:
+def execute_tool(data: MonitoringData, name: str, tool_input: dict, retriever: RunbookRetriever | None = None) -> str:
     """執行工具，回傳 JSON 字串（tool_result 的內容）。參數有問題丟 ToolError。"""
     if name == SEARCH_RUNBOOKS:
         if retriever is None:

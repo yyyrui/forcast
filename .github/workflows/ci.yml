@@ -1,0 +1,81 @@
+# CI：每個 PR、以及合併進 main 之後，自動跑一次檢查
+#
+#   test  ：ruff（風格、常見錯誤）→ pytest（測試）→ 覆蓋率低於 80% 就失敗
+#   image ：建 Docker image → Trivy 掃描已知漏洞，有已修補的 CRITICAL 就失敗
+#
+# 任何一步失敗，PR 上就會顯示紅色 ✗；main 設了 branch protection，紅的 PR 合併不進去。
+# 測試用 mock LLM、假的 MongoDB 與 Redis，不需要 API key，也不會花錢。
+#
+# 第三方 action 都固定在 commit SHA，不用 @v7 這種 tag：tag 可以被改指到別的程式碼
+# （2026 年 3 月 trivy-action 的 tag 就被改成惡意版本過），SHA 改不了。後面的註解寫版本號方便閱讀。
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# 這份 workflow 只需要讀程式碼，不給多餘的權限
+permissions:
+  contents: read
+
+# 同一個 PR 又 push 新的 commit 時，取消還在跑的舊檢查，省時間
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12" # 和 Dockerfile 一致
+          cache: pip # 套件快取起來，第二次之後安裝快很多
+          cache-dependency-path: api/requirements*.txt
+
+      - name: 安裝套件
+        run: pip install -r api/requirements-dev.txt
+
+      - name: ruff（lint 與排版）
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: pytest 與覆蓋率
+        working-directory: api
+        env:
+          LLM_PROVIDER: mock # 保險：就算之後有人設了 API key，CI 也不會真的呼叫 LLM
+        run: pytest --cov=app --cov-report=term-missing --cov-fail-under=80
+
+  image:
+    needs: test # 測試過了才建 image
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # api 是 FastAPI；frontend 是 Nginx + 靜態檔
+        include:
+          - name: api
+            context: .
+            dockerfile: api/Dockerfile
+          - name: frontend
+            context: frontend
+            dockerfile: frontend/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 建 image
+        # tag 用 commit SHA：看到 image 就知道是哪一版程式碼建的
+        run: docker build -t aiops-${{ matrix.name }}:${{ github.sha }} -f ${{ matrix.dockerfile }} ${{ matrix.context }}
+
+      - name: Trivy 漏洞掃描
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: aiops-${{ matrix.name }}:${{ github.sha }}
+          severity: CRITICAL
+          # 只看「已經有修補版本」的漏洞：還沒有修補的，我們也沒辦法升級解決，擋下來只會卡住所有 PR
+          ignore-unfixed: true
+          exit-code: "1"

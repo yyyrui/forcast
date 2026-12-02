@@ -64,6 +64,18 @@ class Report(BaseModel):
     from_cache: bool = Field(default=False, description="true 表示直接取自 Redis 報告快取，沒有呼叫 LLM")
 
 
+class RelatedDeployment(BaseModel):
+    """規則找到的相關部署：事件開始前 15 分鐘內最近的一次。只代表時間吻合，不代表因果。"""
+
+    timestamp: datetime
+    service: str
+    version: str
+    commit: str | None = None
+    author: str | None = None
+    description: str = ""
+    minutes_after_deploy: float = Field(description="部署後幾分鐘開始異常")
+
+
 class IncidentSummary(BaseModel):
     incident_id: str
     dataset_id: str
@@ -78,6 +90,8 @@ class IncidentSummary(BaseModel):
     points: int
     status: IncidentStatus
     created_at: datetime
+    # 預設 None：沒有相關部署，或是加上這個功能之前建立的事件
+    related_deployment: RelatedDeployment | None = None
 
 
 class IncidentOut(IncidentSummary):

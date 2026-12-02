@@ -11,8 +11,9 @@ let currentDatasetId = null;
 let selectedIncidentId = null;
 let chart = null;
 let pollTimer = null;
+let waitingIncidentId = null; // 報告面板打開了、但還在調查中的事件
 
-const STATUS_TEXT = { queued: "排隊中", investigating: "調查中", done: "完成", failed: "失敗" };
+const STATUS_TEXT = { queued: "等待中", investigating: "調查中", done: "完成", failed: "失敗" };
 const CONFIDENCE_TEXT = { high: "高", medium: "中", low: "低" };
 
 // 統一處理 API 回應：失敗時把後端的 detail 訊息拿出來顯示
@@ -190,11 +191,17 @@ async function loadIncidents() {
   }
 }
 
+// 規則找到的相關部署（事件前 15 分鐘內）：只代表時間吻合，不代表因果
+function deploymentText(d) {
+  if (!d) return "—";
+  return `${d.service} ${d.version}（部署後 ${d.minutes_after_deploy} 分鐘）`;
+}
+
 function renderIncidents(items) {
   const body = $("incident-body");
   body.innerHTML = "";
   if (items.length === 0) {
-    body.innerHTML = '<tr><td colspan="6" class="hint">沒有事件</td></tr>';
+    body.innerHTML = '<tr><td colspan="7" class="hint">沒有事件</td></tr>';
     return;
   }
   for (const item of items) {
@@ -205,6 +212,7 @@ function renderIncidents(items) {
       el("td", item.metric),
       el("td", `${item.direction === "spike" ? "↑ 升高" : "↓ 下降"}  ${item.peak_value.toFixed(1)}（正常 ${item.expected.toFixed(1)}）`),
       el("td", item.score.toFixed(1)),
+      el("td", deploymentText(item.related_deployment)),
     );
     const statusTd = document.createElement("td");
     statusTd.append(el("span", STATUS_TEXT[item.status] ?? item.status, "badge " + item.status));
@@ -225,6 +233,9 @@ function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
     const items = await loadIncidents();
+    // 推播連結打開的報告還在調查中：完成後自動刷新報告面板
+    const opened = items.find((i) => i.incident_id === waitingIncidentId);
+    if (opened && (opened.status === "done" || opened.status === "failed")) showReport(opened.incident_id);
     if (items.some((i) => i.status === "queued" || i.status === "investigating")) schedulePoll();
   }, POLL_MS);
 }
@@ -237,6 +248,7 @@ $("refresh-btn").addEventListener("click", async () => {
 // ---------- 報告 ----------
 async function showReport(incidentId) {
   selectedIncidentId = incidentId;
+  waitingIncidentId = null;
   const inc = await request(`/incidents/${incidentId}`);
   const section = $("report");
   const body = $("report-body");
@@ -246,9 +258,24 @@ async function showReport(incidentId) {
 
   if (inc.status === "failed") {
     body.append(el("p", "調查失敗：" + (inc.error ?? "未知錯誤"), "status error"));
+  } else if (inc.status === "queued" || inc.status === "investigating") {
+    // 從推播連結進來時，agent 可能還在調查
+    body.append(el("p", `agent ${STATUS_TEXT[inc.status]}，完成後這裡會自動顯示報告。`, "status"));
+    if (inc.related_deployment) {
+      body.append(el("p", `相關部署（規則：事件前 15 分鐘內）：${deploymentText(inc.related_deployment)}`, "meta"));
+    }
+    waitingIncidentId = incidentId;
+    schedulePoll();
   } else if (inc.report) {
     const r = inc.report;
     body.append(el("p", r.summary));
+
+    if (inc.related_deployment) {
+      const d = inc.related_deployment;
+      body.append(
+        el("p", `相關部署（規則：事件前 15 分鐘內）：${deploymentText(d)}，${d.description}。只代表時間吻合，不代表因果。`, "meta"),
+      );
+    }
 
     body.append(el("h3", "可能原因"));
     const cause = el("p", r.probable_cause + " ");
@@ -304,5 +331,23 @@ $("reinvestigate-btn").addEventListener("click", async () => {
   }
 });
 
+// ---------- 推播連結：網址 #incident=<id> 直接打開該事件的報告 ----------
+async function openIncidentFromHash() {
+  const match = location.hash.match(/^#incident=([0-9a-f]+)$/);
+  if (!match) return false;
+  try {
+    const inc = await request(`/incidents/${match[1]}`);
+    currentDatasetId = inc.dataset_id; // 事件列表只顯示同一份資料的事件
+    await showReport(inc.incident_id);
+  } catch (err) {
+    setStatus($("detect-status"), "無法打開推播連結的事件：" + err.message, "error");
+  }
+  return true;
+}
+
+window.addEventListener("hashchange", openIncidentFromHash);
+
 loadSamples();
-loadIncidents();
+openIncidentFromHash().then((opened) => {
+  if (!opened) loadIncidents();
+});

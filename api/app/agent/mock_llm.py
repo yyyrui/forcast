@@ -137,9 +137,7 @@ def _write_report(incident: dict, results: dict[str, list[dict]], with_reference
     log_result = (results.get("search_logs") or [{}])[0]
     top_logs = [p for p in log_result.get("patterns", []) if p["count"] >= 2][:3]
     for p in top_logs:
-        evidence.append(
-            f"{p['first_seen']}~{p['last_seen']} {p['level']} log 出現 {p['count']} 次：{p['example']}"
-        )
+        evidence.append(f"{p['first_seen']}~{p['last_seen']} {p['level']} log 出現 {p['count']} 次：{p['example']}")
 
     # 規則 3：事件前的部署
     deployments = (results.get("list_deployments") or [{}])[0].get("deployments", [])

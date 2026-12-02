@@ -121,7 +121,7 @@ class RunbookRetriever:
                 self.chunks.append(chunk)
                 corpus.append(tokenize(f"{header}\n{chunk.section}\n{chunk.text}"))
 
-        # 知識庫版本：任何一份 runbook 改了，版本就會變。worker 用它當報告快取 key 的一部分，
+        # 知識庫版本：任何一份 runbook 改了，版本就會變。調查時用它當報告快取 key 的一部分，
         # runbook 更新後不會拿到用舊知識庫寫的報告
         self.version = digest.hexdigest()[:12]
         # BM25Okapi 收到空的 corpus 會除以零，所以沒有 runbook 時不建索引

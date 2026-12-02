@@ -1,8 +1,8 @@
-"""worker 的測試：報告快取的 key 要跟著知識庫版本變。"""
+"""調查流程的測試：報告快取的 key 要跟著知識庫版本變。"""
 
 from app.config import settings
+from app.investigation import report_cache_key
 from app.rag.retriever import RunbookRetriever
-from app.worker import report_cache_key
 
 
 def test_cache_key_depends_on_knowledge_version(tmp_path):

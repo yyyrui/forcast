@@ -67,10 +67,7 @@ def _season_period(step: pd.Timedelta, n: int) -> int | None:
     殘差幾乎都是 0，MAD 變得極小，一點點偏差就被放大成很高的分數（實測誤報整天）。
     所以至少要 MIN_CYCLES 個週期才用 STL，不夠就退回滾動中位數。
     """
-    if step >= pd.Timedelta(days=1):
-        period = 7
-    else:
-        period = round(pd.Timedelta(days=1) / step)
+    period = 7 if step >= pd.Timedelta(days=1) else round(pd.Timedelta(days=1) / step)
     return period if period >= 2 and n >= MIN_CYCLES * period else None
 
 
@@ -108,12 +105,18 @@ def detect(
     history: pd.DataFrame,
     threshold: float = DEFAULT_THRESHOLD,
     max_incidents: int = MAX_INCIDENTS,
+    *,
+    seasonal: bool = True,
+    two_pass: bool = True,
 ) -> DetectionResult:
     """偵測異常。
 
     參數：
         history: 欄位 timestamp（datetime）、value（數字），依時間排序
         threshold: robust z-score 的門檻，越大越嚴格（誤報少、但可能漏抓）
+        seasonal: False = 不估季節性，一律用滾動中位數（等於資料少於 4 個週期時的備用方法）
+        two_pass: False = 只做一輪，不挖掉異常點重估
+    seasonal 與 two_pass 是給 scripts/evaluate.py 比較方法用的，API 一律用預設值。
     """
     step = _infer_step(history["timestamp"])
     # origin="start"：以第一筆的時間為基準切格子，NAB 那種 00:04、00:09 的時間不會被挪動
@@ -125,14 +128,14 @@ def detect(
         .interpolate(method="linear")
     )
 
-    period = _season_period(step, len(y))
+    period = _season_period(step, len(y)) if seasonal else None
     expected = _fit_expected(y, period)
     score = _robust_score(y - expected)
 
     # 第二輪：把第一輪找到的異常點挖掉（用前後內插補上）再估一次「正常值」。
     # 實測只做一輪時，10-06 06:00 的 900ms 尖峰會滲進季節性，讓每一天 06:00 的正常值都被墊高。
     first_pass = score.abs() > threshold
-    if period is not None and first_pass.any():
+    if two_pass and period is not None and first_pass.any():
         cleaned = y.mask(first_pass).interpolate(method="linear").bfill().ffill()
         expected = _fit_expected(cleaned, period)
         score = _robust_score(y - expected)

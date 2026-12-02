@@ -2,9 +2,41 @@
 
 監控指標出現異常時，由 AI agent 自動查詢同時段的其他指標、錯誤 log 與部署紀錄，並搜尋團隊的維運手冊（runbook），寫出一份「可能原因、證據、建議處理」的事件報告，取代工程師半夜爬 log 的第一輪調查。
 
-後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，runbook 檢索（RAG）用 BM25，背景任務透過 Redis 佇列交給 worker 執行。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
+後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，runbook 檢索（RAG）用 BM25，偵測完在背景（FastAPI BackgroundTasks）調查，報告用 Redis 快取。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
 
 > 這個專案一開始是需求預測服務（ETS 預測 + 80% 區間），之後重構成 AIOps。因為模型、API、基礎設施從一開始就分開，重構時只換掉偵測與調查的部分，Docker、MongoDB、部署方式都沿用。過程見 Git 紀錄。
+
+---
+
+## 範圍：最小版
+
+這是實習求職用的作品。原本的一個月計畫還包含 Prometheus、預測式警示、一鍵回滾等功能，後來刻意砍成最小版：**每個用到的技術都要能講清楚為什麼用、怎麼運作，比功能多更重要。**
+
+**已完成**
+
+- [x] 統計異常偵測（STL + robust z-score），相鄰異常點合併成事件
+- [x] 偵測評估：NAB 與模擬資料上的 recall、precision、誤報率
+- [x] AI agent 調查：Claude tool use，查指標、log、部署紀錄，寫出事件報告；沒有 API key 時用 mock LLM
+- [x] runbook 知識庫（RAG，BM25 檢索）：agent 調查時搜尋，Discord 通知附上建議的 runbook
+- [x] 規則式部署關聯：事件前 15 分鐘內有部署就標出版本
+- [x] Discord 推播：異常指標、時段、相關部署、建議的 runbook、報告連結
+- [x] 測試：101 個，覆蓋率 93%；API 測試用假的 MongoDB、Redis 與 LLM，不需要任何外部服務
+- [x] CI（GitHub Actions）：ruff → pytest + 覆蓋率 → 建 image → Trivy 漏洞掃描
+- [x] 簡化架構：拿掉 worker 與 Redis 佇列，調查改用 FastAPI 的 BackgroundTasks；Redis 只留報告快取。服務從 5 個減成 4 個
+
+**接下來（只做這些）**
+
+- [ ] main 設 branch protection：CI 沒過的 PR 合併不進去
+- [ ] Kubernetes（kind）最小部署：api、frontend、MongoDB、Redis；API key 與 webhook 網址放 Secret；API 加 readiness / liveness probe
+- [ ] README 收尾、3 分鐘示範影片、面試準備筆記
+
+**刻意不做**（理由：超出實習作品需要的範圍，做了也很難在面試時講透）
+
+- 推 image 到 GHCR、ArgoCD：kind 跑在本機，直接把 image 載入叢集就好
+- Prometheus 收集真實指標、K8s CronJob 定期偵測
+- 預測式警示（ETS）、conformal 門檻
+- 一鍵回滾、「壞版本」示範、部署紀錄改讀 K8s 版本歷史
+- RAG 擴充（向量資料庫、事件記憶）、Helm、Istio、公有雲
 
 ---
 
@@ -12,11 +44,13 @@
 
 - 上傳指標 CSV（`timestamp`、`value`），或一鍵載入內建的模擬監控資料
 - 統計方法偵測異常，圖上標出異常點與「正常該有的值」
+- 規則式部署關聯：事件開始前 15 分鐘內有部署，就標出那個版本與「部署後幾分鐘開始異常」（只代表時間吻合，不代表因果）
 - 每個異常事件自動交給 AI agent 調查，前端即時顯示調查狀態
 - agent 的報告包含：摘要、可能原因、證據（具體時間與數值）、建議處理、信心程度、參考的 runbook，以及它呼叫了哪些工具
 - agent 可以搜尋 runbook 知識庫（RAG），用團隊的確認步驟與處理方式寫建議；`RAG_ENABLED=false` 可關掉來比較
 - 同一個事件的報告存在 Redis，重新上傳同樣的資料不會重複呼叫 LLM
 - 沒有 API key 時自動改用 mock LLM，照樣能跑完整個流程
+- 新事件推播到 Discord：指標、時段、相關部署、建議的 runbook，點連結直接打開報告
 
 ## 設計原則：偵測交給統計，agent 只負責調查
 
@@ -30,29 +64,28 @@
 
 ```
 瀏覽器 ──> 前端（Nginx） ──> API（FastAPI）──┬──> MongoDB（資料集、事件、報告）
-                                             └──> Redis（調查佇列、報告快取）
-                                                     │
-                                  worker ◄───────────┘  取出任務
-                                    │
-                                    ├──> agent ──> Claude API（tool use）
-                                    │      ├──> 工具：查指標、搜尋 log、查部署紀錄
-                                    │      └──> 工具：搜尋 runbook（RAG，BM25 索引在 worker 記憶體裡）
-                                    └──> 報告寫回 MongoDB
+                                  │           └──> Redis（報告快取）
+                                  │
+                                  └─ 背景調查（BackgroundTasks，回應送出後才執行）
+                                       ├──> 新事件推播到 Discord（調查前先送）
+                                       ├──> agent ──> Claude API（tool use）
+                                       │      ├──> 工具：查指標、搜尋 log、查部署紀錄
+                                       │      └──> 工具：搜尋 runbook（RAG，BM25 索引在 API 記憶體裡）
+                                       └──> 報告寫回 MongoDB 與 Redis
 
-GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
-              （lint、測試、掃描）  （image）   （ArgoCD 自動同步，選做）
+PR ──> GitHub Actions（ruff、pytest、覆蓋率、建 image、Trivy）──> 綠燈才能合併進 main
 ```
 
 一次偵測與調查的流程：
 
 1. 前端送出 `POST /api/detections`，Nginx 轉給 API
 2. API 從 MongoDB 讀資料，用 STL + robust z-score 偵測異常（約 1 秒，同步完成）
-3. 每個事件寫進 MongoDB（狀態 `queued`），事件 ID 丟進 Redis 佇列，API 立刻回應
-4. worker 從佇列取出事件，先查 Redis 有沒有同一事件的報告；沒有就啟動 agent
+3. 每個事件用規則標出相關部署，寫進 MongoDB（狀態 `queued`），API 立刻回應
+4. 回應送出後，背景逐一調查新事件：先推播到 Discord，再查 Redis 有沒有同一事件的報告；沒有就啟動 agent
 5. agent 呼叫 Claude，Claude 決定要查哪些工具；我們執行工具、把結果送回去，直到它呼叫 `submit_report`。通常先查指標、log、部署紀錄，再用錯誤 log 的內容搜尋 runbook
 6. 報告寫回 MongoDB 與 Redis，前端輪詢 `GET /api/incidents` 看到狀態變成「完成」
 
-為什麼要佇列：agent 呼叫 LLM 一次要幾秒到幾十秒，一次偵測可能有好幾個事件，不能讓 API 卡著等。
+為什麼要在背景跑：agent 呼叫 LLM 一次要幾秒到幾十秒，一次偵測可能有好幾個事件，不能讓 API 卡著等。
 
 ## 技術選擇
 
@@ -62,13 +95,14 @@ GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
 | 異常偵測 | statsmodels STL + robust z-score |
 | AI agent | Anthropic Python SDK（tool use，自己寫迴圈），預設模型 `claude-haiku-5-5` |
 | RAG 知識庫 | Markdown runbook（固定模板）+ rank-bm25 關鍵字檢索 |
-| 背景任務 | Redis list 佇列 + worker（和 API 共用同一個 image） |
+| 背景任務 | FastAPI BackgroundTasks |
 | 前端 | HTML、JavaScript、Chart.js、Nginx |
 | 資料庫 | MongoDB |
-| 快取 / 佇列 | Redis |
+| 報告快取 | Redis |
 | 容器 | Docker、Docker Compose |
-| 部署 | Kubernetes（kind）、ArgoCD（選做） |
-| CI/CD | GitHub Actions、pytest、ruff、Trivy、GHCR |
+| 通知 | Discord webhook（標準庫 urllib） |
+| 部署 | Kubernetes（kind） |
+| CI | GitHub Actions、ruff、pytest、pytest-cov、Trivy |
 
 ## 專案結構
 
@@ -77,18 +111,21 @@ forcast/
 ├── api/
 │   ├── app/
 │   │   ├── main.py             # FastAPI 入口，註冊路由與 /health
-│   │   ├── worker.py           # 背景 worker：從 Redis 取任務交給 agent
+│   │   ├── investigation.py    # 背景調查：推播 → 查快取 → agent → 寫回報告
 │   │   ├── config.py           # 從環境變數讀取設定
 │   │   ├── db.py               # MongoDB 連線
-│   │   ├── cache.py            # Redis：調查佇列與報告快取
+│   │   ├── cache.py            # Redis 報告快取
 │   │   ├── schemas.py          # API 輸入輸出格式（Pydantic）
 │   │   ├── routers/
 │   │   │   ├── datasets.py     # POST /datasets、範例資料
-│   │   │   ├── detections.py   # POST /detections：偵測並把事件排入佇列
+│   │   │   ├── detections.py   # POST /detections：偵測，並在背景調查新事件
 │   │   │   └── incidents.py    # 查詢事件與報告、重新調查
 │   │   ├── services/
 │   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
-│   │   │   └── detector.py     # 異常偵測（STL + robust z-score）
+│   │   │   ├── detector.py     # 異常偵測（STL + robust z-score）
+│   │   │   ├── deployments.py  # 部署紀錄與規則式部署關聯
+│   │   │   ├── notifier.py     # Discord 推播
+│   │   │   └── evaluation.py   # 對照已知異常算 recall、precision、誤報
 │   │   ├── agent/
 │   │   │   ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
 │   │   │   ├── tools.py        # 查指標、搜尋 log、查部署紀錄、搜尋 runbook
@@ -96,10 +133,10 @@ forcast/
 │   │   │   └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
 │   │   └── rag/
 │   │       └── retriever.py    # runbook 載入、切段、BM25 檢索
-│   ├── tests/                  # pytest：偵測器、CSV、agent 迴圈、檢索評估
+│   ├── tests/                  # pytest：偵測器、評估、CSV、agent、檢索、推播、API 整合測試
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
-│   └── Dockerfile              # API 與 worker 共用
+│   └── Dockerfile
 ├── frontend/
 │   ├── index.html
 │   ├── app.js                  # 選資料、偵測、畫圖、輪詢報告
@@ -107,13 +144,17 @@ forcast/
 │   └── Dockerfile
 ├── data/
 │   ├── knowledge/runbooks/     # RAG 知識庫：_TEMPLATE.md + 8 份 runbook
-│   ├── simulated/              # 模擬監控資料：4 個指標、app.log、deployments.json
+│   ├── simulated/              # 模擬監控資料：4 個指標、app.log、deployments.json、labels.json
 │   └── nab/                    # NAB 資料集（不進 Git，用腳本下載）
+├── docs/
+│   └── evaluation.md           # 偵測評估結果（由 scripts/evaluate.py 產生）
 ├── scripts/
 │   ├── generate_simulated_data.py
-│   └── download_nab.py
-├── k8s/                        # 第 3 週
-├── .github/workflows/          # 第 2 週
+│   ├── download_nab.py
+│   └── evaluate.py             # 在 NAB 與模擬資料上評估偵測器
+├── k8s/                        # 待做：kind 部署設定
+├── .github/workflows/ci.yml    # CI：ruff、pytest、覆蓋率、建 image、Trivy
+├── ruff.toml                   # lint 與排版規則
 ├── docker-compose.yml
 ├── .env.example
 └── README.md
@@ -149,6 +190,14 @@ LLM_MODEL=claude-haiku-5-5     # 開發用便宜的小模型；要更好的推�
 
 然後 `docker compose up -d` 重新啟動。每份報告都會記錄 token 用量，方便估算費用。
 
+### Discord 推播
+
+1. 自己建一個 Discord 伺服器與頻道（例如 `#aiops-alerts`）
+2. 頻道設定 → 整合 → Webhook → 新 Webhook → 複製網址
+3. 貼到 `.env` 的 `DISCORD_WEBHOOK_URL=`，然後 `docker compose up -d`
+
+webhook 網址等同密碼（拿到的人都能往頻道發訊息），只放 `.env`，不進 Git。每個事件只推播一次，按「重新調查」不會重送；推播失敗只記在事件上，不影響調查。
+
 ## 模擬資料
 
 `data/simulated/` 是 14 天、每 5 分鐘一筆的監控資料（由 `scripts/generate_simulated_data.py` 用固定亂數種子產生），裡面埋了三個不同原因的事件，指標、log、部署紀錄的時間互相對得上：
@@ -163,27 +212,7 @@ LLM_MODEL=claude-haiku-5-5     # 開發用便宜的小模型；要更好的推�
 
 ## 知識庫（RAG）
 
-agent 調查時可以呼叫 `search_runbooks` 搜尋 `data/knowledge/runbooks/` 的維運手冊。每份 runbook 用同一個模板（`_TEMPLATE.md`）：開頭是標題、相關服務、指標、關鍵字，內容固定分成「症狀、常見原因、確認步驟、處理方式」四段。
-
-| runbook | 用途 |
-| --- | --- |
-| `rb-conn-pool-exhaustion` | 下游連線池耗盡（對應事件 10-06） |
-| `rb-traffic-surge` | 流量暴增（對應事件 10-05） |
-| `rb-batch-job-cpu` | 排程批次作業吃 CPU（對應事件 10-07） |
-| `rb-deploy-regression` | 部署後異常的判斷與回滾流程 |
-| `rb-slow-query`、`rb-redis-memory-full`、`rb-disk-full`、`rb-tls-cert-expired` | 干擾用，檢驗檢索會不會找錯 |
-
-runbook 只寫通用的判斷與處理方式，不寫模擬事件的答案；原因仍然要由指標、log、部署紀錄證明，runbook 提供的是確認步驟與處理建議。
-
-檢索流程：
-1. worker 啟動時讀進所有 runbook，依 `##` 切成段落（8 份共 32 段）
-2. 斷詞：英文取單字，中文每兩個字切一段（不需要 jieba 等斷詞套件）；標題與關鍵字加進每一段的索引
-3. 用 BM25 打分，回傳最相關的 3 段給 agent
-4. 報告的 `references` 只能填知識庫裡存在的 id（strict schema 的 enum），迴圈再過濾掉這次調查沒有實際查到的
-
-檢索評估（`tests/test_retriever.py`）：12 個 agent 可能會用的查詢（英文 log 原文與中文現象描述都有），正確的 runbook 全部排在前 3 名，第 1 名正確率門檻 90%。改 runbook 時跑這組測試，確認檢索品質沒有變差。
-
-新增 runbook：複製 `_TEMPLATE.md`、改檔名（檔名就是 id）、填內容，再跑 `pytest tests/test_retriever.py`。報告快取的 key 包含知識庫版本，runbook 改了不會拿到舊報告。
+agent 調查時可以呼叫 `search_runbooks`，搜尋 `data/knowledge/runbooks/` 的 8 份維運手冊（固定模板：症狀、常見原因、確認步驟、處理方式），用 BM25 回傳最相關的 3 段。runbook 只提供處理建議，不當作證據；報告的 `references` 只會列出這次實際查到的 runbook。`tests/test_retriever.py` 用 12 個查詢確認正確的 runbook 都排在前 3 名。新增 runbook：複製 `_TEMPLATE.md`，檔名就是 id。
 
 ## 偵測方法與評估
 
@@ -193,15 +222,26 @@ runbook 只寫通用的判斷與處理方式，不寫模擬事件的答案；原
 4. 第二輪：挖掉第一輪的異常點再估一次正常值，避免尖峰滲進季節性
 5. |分數| > 4 的點為異常，相鄰的異常點合併成事件，至少 2 個點才成立
 
-參數用模擬資料（6 個已知事件）與 NAB（Numenta Anomaly Benchmark，8 個已知異常）掃描選定：
+STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的：預設參數在模擬資料上有 34 個誤報、每條序列 11.5 秒，調整後 0 個誤報、約 1 秒。
 
-| 設定 | 模擬資料 | NAB | 每條序列耗時 |
+### 評估結果
+
+`python scripts/evaluate.py` 在兩個有標註的資料集上評估，完整表格（門檻 3～6、三種方法）在 [docs/evaluation.md](docs/evaluation.md)：
+
+- **NAB**（Numenta Anomaly Benchmark）：5 條 AWS 指標，8 個人工標註的異常，共 70 天
+- **模擬資料**：4 條指標，6 個埋入的事件，共 56 天
+
+| 資料集（門檻 4） | recall | precision | 誤報（每條指標每天） |
 | --- | --- | --- | --- |
-| STL 預設參數、單點即成立 | 6/6 抓到，34 個誤報 | 8/8 | 11.5 秒 |
-| seasonal=31 + jump、至少 2 點 | 6/6 抓到，0 個誤報 | 8/8 | 0.6 秒 |
-| 再加上兩輪偵測（目前） | 6/6 抓到，0 個誤報 | 8/8，窗外事件 23 → 19 | 1.3 秒 |
+| NAB | 8/8（100%） | 28% | 0.66 |
+| 模擬資料 | 6/6（100%） | 100% | 0 |
 
-NAB 資料是 AGPL 授權，不放進 Git，需要時執行 `python scripts/download_nab.py`。
+- **門檻為什麼是 4**：這是兩個資料集都還能 100% 抓到的最高門檻。提高到 5，NAB 的誤報降到每天 0.2 次，但兩個資料集各漏 1 個異常。
+- **NAB 的誤報偏多**：照常態假設，|z| > 4 只有約 0.006% 的點會超過，NAB 實際有 4% 的正常點被標成異常。AWS 指標的殘差是厚尾分布，固定的 z 門檻換了資料就不準；用資料本身校準門檻（conformal）是之後的改進方向。
+- **STL 不是在每種資料都比較好**：模擬資料有明顯的每日週期，STL 6/6 全抓到，滾動中位數漏 1 個；NAB 的 AWS 指標週期性弱，滾動中位數的誤報反而較少（每天 0.26 次），但也漏 1 個。
+- **兩輪偵測**：NAB 的誤報從 52 個降到 46 個，模擬資料的正常點誤標率從 0.22% 降到 0.09%。
+
+評分是簡化版：已知異常的時間窗和偵測事件有重疊就算抓到，不是 NAB 官方計分。NAB 資料是 AGPL 授權，不放進 Git，需要時執行 `python scripts/download_nab.py`。
 
 ## API
 
@@ -211,46 +251,50 @@ NAB 資料是 AGPL 授權，不放進 Git，需要時執行 `python scripts/down
 | GET | `/samples` | 內建範例指標清單 |
 | POST | `/datasets` | 上傳 CSV，回傳 `dataset_id` |
 | POST | `/datasets/samples/{name}` | 載入內建範例 |
-| POST | `/detections` | 偵測異常，事件排入調查佇列 |
-| GET | `/incidents` | 列出事件（可用 `dataset_id` 篩選） |
+| POST | `/detections` | 偵測異常，新事件在背景調查 |
+| GET | `/incidents` | 列出事件與規則找到的相關部署（可用 `dataset_id` 篩選） |
 | GET | `/incidents/{id}` | 單一事件與完整報告 |
 | POST | `/incidents/{id}/investigate` | 重新調查（略過報告快取） |
 
 ## 部署到 Kubernetes（kind）
 
-> 第 3 週完成。
+> 待做（見上面「範圍」）。
 
-## CI/CD 流程
+## CI 流程
 
-> 第 2 週完成。規劃：
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml)，每個 PR 與合併進 main 時自動執行：
 
-1. **lint**：ruff 檢查程式碼風格
-2. **測試**：pytest，LLM 一律用 mock（不花錢、結果固定），覆蓋率低於 70% 即失敗
-3. **建置與掃描**：建 Docker image，Trivy 掃描，有 CRITICAL 弱點即失敗
-4. **推送**（僅限 `main`）：image 推到 GHCR，tag 為 commit SHA
+1. **ruff**：程式碼風格與常見錯誤（沒用到的 import、可變的預設參數等），規則在 `ruff.toml`
+2. **pytest + 覆蓋率**：LLM 一律用 mock，MongoDB 與 Redis 用記憶體裡的假版本（mongomock、fakeredis），不需要啟動任何服務；覆蓋率低於 80% 即失敗（目前 93%）
+3. **建 image**：api 與 frontend，tag 用 commit SHA
+4. **Trivy**：掃描 image 裡的已知漏洞，有「已經有修補版本」的 CRITICAL 即失敗
+
+第三方 action 都固定在 commit SHA，不用 `@v7` 這種 tag：tag 可以被改指到別的程式碼，SHA 不行。
 
 ## 在本機跑測試
 
 ```bash
 cd api
 pip install -r requirements-dev.txt
-pytest
+ruff check .. && ruff format --check ..   # 和 CI 一樣的 lint
+pytest --cov=app                          # 測試與覆蓋率
 ```
 
 ## 設計決策
 
 - **為什麼偵測不交給 LLM**：見上面「設計原則」。統計方法結果可重現、可以用已知異常評估；LLM 每次回答可能不同，也說不出門檻在哪。
+- **為什麼部署關聯用規則，不交給 agent**：「事件前 15 分鐘內有部署」結果可重現、說得出依據，也不花 LLM 費用。限制是它只代表時間吻合，不代表因果：部署剛好和流量活動同時發生，規則一樣會標上，所以前端寫明「只代表時間吻合」，判斷因果交給人或 agent 報告。
 - **為什麼 agent 自己寫迴圈，不用 LangChain**：只有 3 個工具，官方 SDK 的 tool use 就夠用。迴圈約 60 行，每一步都看得到，出問題時好查。
-- **為什麼 RAG 用 BM25，不用向量資料庫**：知識庫只有十幾份文件，不值得為它多架一個服務；SRE 的查詢多半是精確字詞（錯誤訊息、服務名稱），關鍵字比對就很準；不需要 embedding 的 API key，CI 與 mock 照樣能跑。檢索包在 `retriever.py` 裡，之後要換向量檢索只改這個檔案。
-- **為什麼 RAG 做成 agent 的工具，而不是調查前先查好塞進提示詞**：最好的搜尋關鍵字是錯誤 log 的內容，agent 要先看過 log 才知道要搜什麼。
-- **為什麼知識庫打包進 image**：改 runbook 跟改程式碼一樣要經過 CI 的檢索評估，版本也跟著 image 走；不需要另外的儲存服務，K8s 上也不用多設定。
-- **為什麼 Redis 從快取改成佇列**：預測服務的計算不到 1 秒，快取的價值有限；agent 一次要幾秒到幾十秒，必須放到背景。Redis 同時保留「報告快取」的角色，避免同一事件重複花 LLM 費用。
-- **為什麼 worker 和 API 共用同一個 image**：兩者永遠是同一版程式碼，K8s 上可以各自調整副本數。
+- **為什麼 RAG 用 BM25，不用向量資料庫**：runbook 只有十幾份，查詢多半是錯誤訊息這種精確字詞，關鍵字檢索就夠準，也不需要另外的服務或 embedding API key；知識庫打包進 image，改 runbook 和改程式碼一樣要過 CI。
+- **為什麼用 BackgroundTasks，不用 worker + Redis 佇列**：原本的版本有獨立的 worker 從 Redis 佇列取任務，後來簡化掉了。這個作品一次只有一個使用者、幾個事件，BackgroundTasks 就夠用，少一個服務、少一套佇列程式。代價是 API 重新啟動時，做到一半的調查會中斷，所以 API 啟動時會把停在「等待中／調查中」的事件標成失敗，使用者按「重新調查」即可。事件量變大、或要開多個 API 副本時，再拆回 worker + 佇列。
+- **為什麼還留著 Redis**：報告快取。同一個事件（同指標、同時段、同一版知識庫）調查過就直接用，不重複花 LLM 費用；設了 7 天 TTL 會自己過期。Redis 掛掉時只是沒有快取，調查照常進行。
 - **為什麼要有 mock LLM**：CI 每次跑都呼叫真的 API 會花錢，結果也不固定；沒有 API key 的人也能照 README 跑起來看到完整流程。mock 走同樣的迴圈與工具，測試才有意義。
 - **為什麼工具回傳要壓縮**：工具結果會整段送進 LLM，每個 token 都要錢。log 依樣式分組計數（100 筆同樣的錯誤只佔一行），指標降採樣成 36 段並附上前一天同時段當基準。
 - **為什麼每次偵測最多 10 個事件、每次調查最多 8 回合**：每個事件、每個回合都是 LLM 費用，要有上限。
 - **為什麼用 kind 而不是雲端 K8s**：免費、可在筆電上重現，任何人都能照 README 跑起來。
-- **為什麼這次不做 Istio**：設定與資源需求都高，一個月的時程內優先把 CI/CD 與 K8s 做完整。
+- **為什麼砍成最小版**：見上面「範圍」。功能越多，每個都講不透；寧可少做，每一個都說得出取捨。
+- **為什麼推播在調查之前送**：值班的人越早知道越好，不用等 LLM 跑完；報告完成後點通知裡的連結就能看。用 MongoDB 的原子更新搶 `notified_at`，同一個事件只會送一次。
+- **為什麼 CI 的 Trivy 只擋「已有修補」的 CRITICAL**：還沒有修補版本的漏洞，升級也解決不了，擋下來只會讓所有 PR 卡住；有修補的就要升級 base image。
 
 ## 踩坑紀錄
 
@@ -259,17 +303,13 @@ pytest
 | 前端顯示的時間比實際早 8 小時 | MongoDB 讀回的 datetime 預設不帶時區，前端把它當成本地時間 | `MongoClient(..., tz_aware=True)`，API 回傳的時間會帶時區 |
 | Windows 上 commit 的檔案變成 CRLF 換行 | Git for Windows 預設 `core.autocrlf=true`，進到 Linux 容器的設定檔或腳本可能出錯 | 加 `.gitattributes`（`* text=auto eol=lf`）統一用 LF |
 | 3 天的資料偵測出整天都是異常 | 5 分鐘資料的每日週期是 288 點，3 天時每個時段只有 3 個點估季節性，STL 過度擬合，殘差幾乎都是 0，MAD 極小，一點偏差就被放大 | 模擬資料延長到 14 天；少於 4 個週期就不用 STL，改用滾動中位數 |
-| worker 一直報 `Timeout reading from socket` | `BRPOP` 會阻塞等待 5 秒，socket 讀取逾時和它差不多長，等任務時被誤判成斷線 | socket 逾時設成 10 秒，比 BRPOP 等待時間長 |
 | API 容器重建後，前端回 502 Bad Gateway | Nginx 的 `proxy_pass` 寫死主機名稱時只在啟動時查一次 IP，API 換 IP 後還打舊的 | 改用 `resolver` + 變數動態解析；DNS 伺服器由官方 image 從 `resolv.conf` 讀出，Docker 與 K8s 都適用 |
-| `docker compose up` 報 `pull access denied for aiops-api` | worker 只寫 `image` 沒寫 `build`，compose 以為要去 Docker Hub 下載 | worker 也寫上同樣的 `build`，第二次建置會命中快取 |
+| 覆蓋率只有 68%，API 路由完全沒測到 | 路由要連 MongoDB 與 Redis，原本的測試只測得到純函式 | 用 FastAPI 的 `dependency_overrides` 換成 mongomock 與 fakeredis，路由程式本身不用改，覆蓋率到 90% |
+| Trivy 掃出 frontend 有 3 個 CRITICAL 漏洞 | `nginx:1.27-alpine` 的 OpenSSL、brotli 是舊版 | 換成 `nginx:1.30-alpine` |
 
 ## 未來工作
 
-- 事件記憶：調查完成的報告也存進知識庫，agent 可以搜尋「以前類似的事件怎麼處理」
-- 檢索改成向量檢索或 BM25 + 向量混合；搜尋結果依 runbook 分組，避免前幾名都來自同一份
-- 部署紀錄改接自己的 GitHub Actions 紀錄，log 改接 Loki、指標改接 Prometheus
-- 可靠佇列：改用 `BLMOVE` 把任務移到處理中清單，worker 當掉時任務不會遺失
-- 用 prompt caching 降低多回合調查的輸入 token 費用
-- 用 Istio 做金絲雀發布，新版模型先接 10% 流量
-- 改用 Helm 管理 K8s 設定
-- 部署到公有雲（GKE 或 EKS）
+見上面「範圍」的「刻意不做」。另外：
+
+- prompt caching 降低多回合調查的輸入 token 費用
+- 部署紀錄改接 GitHub Actions 或 K8s 的真實紀錄（目前是模擬資料）
