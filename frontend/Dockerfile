@@ -1,5 +1,5 @@
 # 前端只有靜態檔案，直接用官方 Nginx image，把檔案和設定範本複製進去就好
-FROM nginx:1.27-alpine
+FROM nginx:1.30-alpine
 
 # API_UPSTREAM：後端位址。docker compose 裡服務名稱 api 就能解析；
 #   K8s 上 Nginx 的 resolver 不會套用 search domain，要改成完整名稱，
