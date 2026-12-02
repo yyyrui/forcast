@@ -34,7 +34,7 @@ services:
     build:
       context: . # repo 根目錄：image 裡要打包 data/simulated 與 data/knowledge
       dockerfile: api/Dockerfile
-    image: aiops-api:local
+    image: aiops-api:local # 固定名稱：kind 部署時也用這個 image
     environment:
       # 主機名稱 "mongo"、"redis" 就是下面的服務名稱，由 compose 內建 DNS 解析
       MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
@@ -68,6 +68,7 @@ services:
 
   frontend:
     build: ./frontend
+    image: aiops-frontend:local # 固定名稱：kind 部署時用 kind load docker-image 載入這個 image
     depends_on:
       api:
         condition: service_healthy

@@ -1,0 +1,41 @@
+# Redis：只當報告快取，資料掉了也只是要重新呼叫 LLM，所以不掛 PVC
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: aiops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          # 快取最多用 100MB，滿了就淘汰最久沒用的 key（快取本來就可以丟）
+          args: ["--maxmemory", "100mb", "--maxmemory-policy", "allkeys-lru"]
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: aiops
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379

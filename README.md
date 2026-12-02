@@ -20,14 +20,14 @@
 - [x] runbook 知識庫（RAG，BM25 檢索）：agent 調查時搜尋，Discord 通知附上建議的 runbook
 - [x] 規則式部署關聯：事件前 15 分鐘內有部署就標出版本
 - [x] Discord 推播：異常指標、時段、相關部署、建議的 runbook、報告連結
-- [x] 測試：101 個，覆蓋率 93%；API 測試用假的 MongoDB、Redis 與 LLM，不需要任何外部服務
+- [x] 測試：102 個，覆蓋率 93%；API 測試用假的 MongoDB、Redis 與 LLM，不需要任何外部服務
 - [x] CI（GitHub Actions）：ruff → pytest + 覆蓋率 → 建 image → Trivy 漏洞掃描
+- [x] Kubernetes（kind）：api、frontend、MongoDB（PVC）、Redis；API key、webhook 網址、資料庫密碼放 Secret；API 有 readiness / liveness probe
 - [x] 簡化架構：拿掉 worker 與 Redis 佇列，調查改用 FastAPI 的 BackgroundTasks；Redis 只留報告快取。服務從 5 個減成 4 個
 
 **接下來（只做這些）**
 
 - [ ] main 設 branch protection：CI 沒過的 PR 合併不進去
-- [ ] Kubernetes（kind）最小部署：api、frontend、MongoDB、Redis；API key 與 webhook 網址放 Secret；API 加 readiness / liveness probe
 - [ ] README 收尾、3 分鐘示範影片、面試準備筆記
 
 **刻意不做**（理由：超出實習作品需要的範圍，做了也很難在面試時講透）
@@ -152,7 +152,7 @@ forcast/
 │   ├── generate_simulated_data.py
 │   ├── download_nab.py
 │   └── evaluate.py             # 在 NAB 與模擬資料上評估偵測器
-├── k8s/                        # 待做：kind 部署設定
+├── k8s/                        # kind 部署設定（見「部署到 Kubernetes」）
 ├── .github/workflows/ci.yml    # CI：ruff、pytest、覆蓋率、建 image、Trivy
 ├── ruff.toml                   # lint 與排版規則
 ├── docker-compose.yml
@@ -247,7 +247,8 @@ STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的�
 
 | 方法 | 路徑 | 說明 |
 | --- | --- | --- |
-| GET | `/health` | 健康檢查，K8s probe 使用 |
+| GET | `/health` | liveness：行程活著就回 200 |
+| GET | `/ready` | readiness：連得到 MongoDB 才回 200，否則 503 |
 | GET | `/samples` | 內建範例指標清單 |
 | POST | `/datasets` | 上傳 CSV，回傳 `dataset_id` |
 | POST | `/datasets/samples/{name}` | 載入內建範例 |
@@ -258,7 +259,45 @@ STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的�
 
 ## 部署到 Kubernetes（kind）
 
-> 待做（見上面「範圍」）。
+kind 用 Docker 容器當 K8s 的節點，在筆電上就能跑一個真的 K8s 叢集。需要先安裝 Docker、[kind](https://kind.sigs.k8s.io/)、kubectl。
+
+```bash
+# 1. 建叢集（只要一次）：主機的 30080 會接到叢集裡的前端
+kind create cluster --name aiops --config k8s/kind/cluster.yaml
+
+# 2. 建 image，載入叢集（kind 的節點看不到本機的 image，要手動載入）
+docker compose build
+kind load docker-image aiops-api:local aiops-frontend:local --name aiops
+
+# 3. namespace 與 Secret：Secret 直接從 .env 建立，密碼、API key、webhook 網址都不寫進 YAML
+kubectl apply -f k8s/namespace.yaml
+kubectl create secret generic aiops-secrets -n aiops --from-env-file=.env
+
+# 4. 部署，等全部 Running
+kubectl apply -f k8s/
+kubectl -n aiops get pods
+```
+
+打開 http://localhost:30080 。改了程式碼之後：重做第 2 步，再 `kubectl -n aiops rollout restart deployment/api`。整個刪掉：`kind delete cluster --name aiops`。
+
+| 檔案 | 內容 |
+| --- | --- |
+| `k8s/kind/cluster.yaml` | kind 叢集設定：把主機的 30080 接到節點 |
+| `k8s/namespace.yaml` | 專案的 namespace `aiops` |
+| `k8s/configmap.yaml` | 不是秘密的設定（資料庫名稱、模型、Redis 位址） |
+| `k8s/api.yaml` | API：readiness / liveness probe、從 Secret 讀密碼 |
+| `k8s/frontend.yaml` | 前端：NodePort 30080 對外 |
+| `k8s/mongo.yaml` | MongoDB：PVC 存資料，Pod 重建資料不會掉 |
+| `k8s/redis.yaml` | Redis：報告快取，資料可以丟，不掛 PVC |
+
+**readiness 與 liveness 的差別**（實際測過）：
+
+| | 打哪裡 | 失敗時 K8s 會 | 把 MongoDB 停掉時 |
+| --- | --- | --- | --- |
+| readiness | `/ready`（會 ping MongoDB） | 暫時不把流量送給這個 Pod | api 變成 `0/1`，前端回 502 |
+| liveness | `/health`（只看行程活著） | 重啟 Pod | 仍然正常，`RESTARTS` 維持 0 |
+
+MongoDB 恢復後 api 自動回到 `1/1`，不用人處理。如果 liveness 也檢查資料庫，MongoDB 一斷線 API 就會被一直重啟，重啟也修不好資料庫，只會讓情況更亂。
 
 ## CI 流程
 

@@ -1,0 +1,14 @@
+# kind 叢集設定：kind create cluster --name aiops --config k8s/kind/cluster.yaml
+#
+# kind 的「節點」其實是一個 Docker 容器，K8s 跑在容器裡面。
+# 瀏覽器要連到叢集裡的前端，需要把主機的 port 接到節點容器的 port：
+#   主機 localhost:30080 → 節點 30080 → frontend 的 NodePort Service → frontend Pod
+# 用 30080 而不是 8080：避免和 docker compose 的 8080 衝突，兩邊可以同時開著比較
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30080
+        protocol: TCP
