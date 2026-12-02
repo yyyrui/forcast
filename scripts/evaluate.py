@@ -108,9 +108,7 @@ def build_report(datasets: list[str], skipped: list[str], seconds: float) -> str
         f"| --- | --- |{SEPARATOR}",
     ]
     for name in datasets:
-        lines += [
-            f"| {name} | {m} | {_cells(evaluate(name, m, detector.DEFAULT_THRESHOLD))} |" for m in METHODS
-        ]
+        lines += [f"| {name} | {m} | {_cells(evaluate(name, m, detector.DEFAULT_THRESHOLD))} |" for m in METHODS]
 
     lines += [
         "",

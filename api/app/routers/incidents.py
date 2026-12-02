@@ -59,9 +59,7 @@ def reinvestigate(
     except redis.RedisError as exc:
         raise HTTPException(status_code=503, detail="調查佇列暫時無法使用") from exc
 
-    db[INCIDENTS].update_one(
-        {"_id": incident_id}, {"$set": {"status": "queued", "report": None, "error": None}}
-    )
+    db[INCIDENTS].update_one({"_id": incident_id}, {"$set": {"status": "queued", "report": None, "error": None}})
     doc = db[INCIDENTS].find_one({"_id": incident_id})
     # 202 Accepted：請求已接受，但工作還沒做完，稍後再查
     return IncidentOut(incident_id=doc["_id"], **doc)

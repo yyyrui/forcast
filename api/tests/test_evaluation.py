@@ -64,17 +64,20 @@ def test_score_detection_miss_counts_false_alarm(spiked):
 
 
 def test_empty_cases_do_not_divide_by_zero():
-    score = Score(windows=0, windows_hit=0, incidents=0, true_incidents=0, days=0, normal_points=0,
-                  flagged_normal_points=0)
+    score = Score(
+        windows=0, windows_hit=0, incidents=0, true_incidents=0, days=0, normal_points=0, flagged_normal_points=0
+    )
     assert score.recall is None and score.precision is None
     assert score.false_alarms_per_day == 0.0 and score.point_fpr == 0.0
 
 
 def test_combine_adds_counts_not_ratios():
-    a = Score(windows=2, windows_hit=2, incidents=4, true_incidents=2, days=10, normal_points=100,
-              flagged_normal_points=1)
-    b = Score(windows=1, windows_hit=0, incidents=1, true_incidents=0, days=5, normal_points=50,
-              flagged_normal_points=2)
+    a = Score(
+        windows=2, windows_hit=2, incidents=4, true_incidents=2, days=10, normal_points=100, flagged_normal_points=1
+    )
+    b = Score(
+        windows=1, windows_hit=0, incidents=1, true_incidents=0, days=5, normal_points=50, flagged_normal_points=2
+    )
     total = combine([a, b])
 
     assert total.recall == pytest.approx(2 / 3)  # 不是 (100% + 0%) / 2

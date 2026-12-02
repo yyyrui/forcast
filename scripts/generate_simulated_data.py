@@ -102,11 +102,14 @@ def generate_logs() -> list[dict]:
         if within(slot, *INCIDENT_A):
             for _ in range(rng.randint(6, 10)):
                 ts = slot + timedelta(seconds=rng.randint(0, 299))
-                logs.append(log(
-                    ts, "ERROR", "api",
-                    "Timeout acquiring connection from pool (pool_size=10, waiting=37) "
-                    "calling payment-service",
-                ))
+                logs.append(
+                    log(
+                        ts,
+                        "ERROR",
+                        "api",
+                        "Timeout acquiring connection from pool (pool_size=10, waiting=37) calling payment-service",
+                    )
+                )
             for _ in range(rng.randint(3, 5)):
                 ts = slot + timedelta(seconds=rng.randint(0, 299))
                 logs.append(log(ts, "ERROR", "api", "POST /checkout 503 in 5002ms: upstream timeout"))
@@ -141,8 +144,14 @@ def generate_logs() -> list[dict]:
         ts = datetime(2026, 10, day, 3, 5)
         rows = rng.randint(35_000, 45_000)
         logs.append(log(ts, "INFO", "worker", "Scheduled job report-export started (cron: 5 3 * * *)"))
-        logs.append(log(ts + timedelta(minutes=2), "INFO", "worker",
-                        f"Scheduled job report-export finished: {rows:,} rows in 2m"))
+        logs.append(
+            log(
+                ts + timedelta(minutes=2),
+                "INFO",
+                "worker",
+                f"Scheduled job report-export finished: {rows:,} rows in 2m",
+            )
+        )
 
     logs.sort(key=lambda r: r["timestamp"])
     return logs
@@ -150,21 +159,62 @@ def generate_logs() -> list[dict]:
 
 DEPLOYMENTS = [
     # 前兩筆是「正常」的部署，之後沒有發生事件：agent 不能看到部署就認定是原因
-    {"timestamp": "2026-09-28 03:00:00", "service": "api", "version": "v2.1.0",
-     "author": "alice", "commit": "47e2a90", "description": "Upgrade FastAPI and pydantic"},
-    {"timestamp": "2026-10-01 08:15:00", "service": "worker", "version": "v0.9.0",
-     "author": "dave", "commit": "b3f81c6", "description": "Add report-export scheduled job (cron: 5 3 * * *)"},
-    {"timestamp": "2026-10-05 02:00:00", "service": "api", "version": "v2.2.0",
-     "author": "alice", "commit": "8f3a1c2", "description": "Add product search filters"},
-    {"timestamp": "2026-10-05 09:30:00", "service": "frontend", "version": "v1.8.0",
-     "author": "bob", "commit": "c41d9e0", "description": "New checkout page layout"},
-    {"timestamp": "2026-10-06 06:00:00", "service": "api", "version": "v2.3.0",
-     "author": "carol", "commit": "e72b5f9",
-     "description": "Switch to new payment-service client; reduce connection pool size 50 -> 10"},
-    {"timestamp": "2026-10-06 06:50:00", "service": "api", "version": "v2.2.1",
-     "author": "carol", "commit": "1a9c3d4", "description": "Rollback to v2.2.x payment client"},
-    {"timestamp": "2026-10-07 10:00:00", "service": "worker", "version": "v0.9.1",
-     "author": "dave", "commit": "5be0f71", "description": "Batch report-export in chunks of 50k rows"},
+    {
+        "timestamp": "2026-09-28 03:00:00",
+        "service": "api",
+        "version": "v2.1.0",
+        "author": "alice",
+        "commit": "47e2a90",
+        "description": "Upgrade FastAPI and pydantic",
+    },
+    {
+        "timestamp": "2026-10-01 08:15:00",
+        "service": "worker",
+        "version": "v0.9.0",
+        "author": "dave",
+        "commit": "b3f81c6",
+        "description": "Add report-export scheduled job (cron: 5 3 * * *)",
+    },
+    {
+        "timestamp": "2026-10-05 02:00:00",
+        "service": "api",
+        "version": "v2.2.0",
+        "author": "alice",
+        "commit": "8f3a1c2",
+        "description": "Add product search filters",
+    },
+    {
+        "timestamp": "2026-10-05 09:30:00",
+        "service": "frontend",
+        "version": "v1.8.0",
+        "author": "bob",
+        "commit": "c41d9e0",
+        "description": "New checkout page layout",
+    },
+    {
+        "timestamp": "2026-10-06 06:00:00",
+        "service": "api",
+        "version": "v2.3.0",
+        "author": "carol",
+        "commit": "e72b5f9",
+        "description": "Switch to new payment-service client; reduce connection pool size 50 -> 10",
+    },
+    {
+        "timestamp": "2026-10-06 06:50:00",
+        "service": "api",
+        "version": "v2.2.1",
+        "author": "carol",
+        "commit": "1a9c3d4",
+        "description": "Rollback to v2.2.x payment client",
+    },
+    {
+        "timestamp": "2026-10-07 10:00:00",
+        "service": "worker",
+        "version": "v0.9.1",
+        "author": "dave",
+        "commit": "5be0f71",
+        "description": "Batch report-export in chunks of 50k rows",
+    },
 ]
 
 

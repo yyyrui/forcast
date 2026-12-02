@@ -103,7 +103,11 @@ def build_payload(incident: dict, runbooks: list[dict], report_url: str) -> dict
                 "color": COLOR_SPIKE if spike else COLOR_DROP,
                 "description": f"agent 已開始調查，報告完成後可在這裡查看：{report_url}",
                 "fields": [
-                    {"name": "時段（UTC）", "value": f"{_fmt(incident['start'])} ~ {_fmt(incident['end'])}", "inline": True},
+                    {
+                        "name": "時段（UTC）",
+                        "value": f"{_fmt(incident['start'])} ~ {_fmt(incident['end'])}",
+                        "inline": True,
+                    },
                     {
                         "name": "峰值 / 正常值",
                         "value": f"{incident['peak_value']:.2f} / {incident['expected']:.2f}（分數 {incident['score']:.1f}）",
@@ -140,9 +144,7 @@ class DiscordNotifier:
 
     def notify(self, incident: dict) -> None:
         """送出通知；失敗時拋出 NotifyError（呼叫端決定怎麼記錄）。"""
-        payload = build_payload(
-            incident, suggest_runbooks(self.retriever, incident), self.report_url(incident["_id"])
-        )
+        payload = build_payload(incident, suggest_runbooks(self.retriever, incident), self.report_url(incident["_id"]))
         body = json.dumps(payload, ensure_ascii=False).encode()
 
         try:

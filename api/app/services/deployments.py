@@ -46,9 +46,7 @@ def _naive_utc(ts) -> pd.Timestamp:
 def related_deployment(deployments: list[dict], incident_start) -> dict | None:
     """事件開始前 15 分鐘內最近的一次部署；沒有就回傳 None。"""
     start = _naive_utc(incident_start)
-    candidates = [
-        d for d in deployments if start - CORRELATION_WINDOW <= _naive_utc(d["timestamp"]) <= start
-    ]
+    candidates = [d for d in deployments if start - CORRELATION_WINDOW <= _naive_utc(d["timestamp"]) <= start]
     if not candidates:
         return None
 

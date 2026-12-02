@@ -75,9 +75,7 @@ def investigate(
 
         if not tool_uses:
             # LLM 用文字回答而沒有呼叫 submit_report：提醒它用工具提交
-            messages.append(
-                {"role": "user", "content": "請根據目前蒐集到的證據，呼叫 submit_report 提交報告。"}
-            )
+            messages.append({"role": "user", "content": "請根據目前蒐集到的證據，呼叫 submit_report 提交報告。"})
             continue
 
         tool_results = []

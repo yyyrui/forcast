@@ -150,14 +150,10 @@ def process(
         report = investigate(incident, client, model, get_monitoring_data(), retriever)
     except Exception as exc:  # 任何錯誤都要讓事件離開 investigating 狀態，不能卡住
         logger.exception("事件 %s 調查失敗", incident_id)
-        db[INCIDENTS].update_one(
-            {"_id": incident_id}, {"$set": {"status": "failed", "error": _error_message(exc)}}
-        )
+        db[INCIDENTS].update_one({"_id": incident_id}, {"$set": {"status": "failed", "error": _error_message(exc)}})
         return
 
-    db[INCIDENTS].update_one(
-        {"_id": incident_id}, {"$set": {"status": "done", "report": report, "error": None}}
-    )
+    db[INCIDENTS].update_one({"_id": incident_id}, {"$set": {"status": "done", "report": report, "error": None}})
     cache.set(cache_key, report)
     logger.info(
         "事件 %s 調查完成：%.1f 秒，%d 次工具呼叫，引用 runbook %s，tokens in=%d out=%d",

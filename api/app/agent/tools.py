@@ -316,9 +316,7 @@ def tool_definitions(metric_names: list[str], runbook_ids: list[str] | None = No
     ]
 
 
-def execute_tool(
-    data: MonitoringData, name: str, tool_input: dict, retriever: RunbookRetriever | None = None
-) -> str:
+def execute_tool(data: MonitoringData, name: str, tool_input: dict, retriever: RunbookRetriever | None = None) -> str:
     """執行工具，回傳 JSON 字串（tool_result 的內容）。參數有問題丟 ToolError。"""
     if name == SEARCH_RUNBOOKS:
         if retriever is None:

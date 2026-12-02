@@ -67,10 +67,7 @@ def _season_period(step: pd.Timedelta, n: int) -> int | None:
     殘差幾乎都是 0，MAD 變得極小，一點點偏差就被放大成很高的分數（實測誤報整天）。
     所以至少要 MIN_CYCLES 個週期才用 STL，不夠就退回滾動中位數。
     """
-    if step >= pd.Timedelta(days=1):
-        period = 7
-    else:
-        period = round(pd.Timedelta(days=1) / step)
+    period = 7 if step >= pd.Timedelta(days=1) else round(pd.Timedelta(days=1) / step)
     return period if period >= 2 and n >= MIN_CYCLES * period else None
 
 

@@ -57,8 +57,7 @@ def build_incident_message(incident: dict, data: MonitoringData) -> str:
     }
     time_range = data.time_range()
     available = (
-        f"可查詢的指標：{', '.join(data.metric_names())}\n"
-        f"監控資料的時間範圍：{time_range[0]} ~ {time_range[1]}（UTC）"
+        f"可查詢的指標：{', '.join(data.metric_names())}\n監控資料的時間範圍：{time_range[0]} ~ {time_range[1]}（UTC）"
         if time_range
         else "目前沒有可查詢的監控資料。"
     )

@@ -106,9 +106,7 @@ def create_detection(
 
     # 回傳事件目前的狀態（重複偵測時，有些事件可能早就調查完了）
     stored = {d["_id"]: d for d in db[INCIDENTS].find({"_id": {"$in": incident_ids}}, {"report": 0})}
-    incidents = [
-        IncidentSummary(incident_id=iid, **stored[iid]) for iid in incident_ids if iid in stored
-    ]
+    incidents = [IncidentSummary(incident_id=iid, **stored[iid]) for iid in incident_ids if iid in stored]
 
     return DetectionOut(
         detection_id=detection_id,

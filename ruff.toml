@@ -1,0 +1,26 @@
+# ruff：Python 的 linter + formatter（Rust 寫的，整個 repo 不到 1 秒跑完）
+# CI 第一步就跑它：風格與常見錯誤先擋下來，不用等到測試或 code review 才發現
+target-version = "py312" # 和 Dockerfile 的 python:3.12 一致
+line-length = 120
+
+[lint]
+select = [
+  "E",   # pycodestyle：基本風格
+  "W",   # pycodestyle 警告：行尾空白等
+  "F",   # pyflakes：沒用到的 import / 變數、未定義的名稱
+  "I",   # isort：import 排序
+  "B",   # flake8-bugbear：容易出 bug 的寫法，例如可變的預設參數
+  "UP",  # pyupgrade：改用新版 Python 的寫法
+  "N",   # pep8-naming：命名規則
+  "SIM", # flake8-simplify：可以寫得更簡單的地方
+]
+ignore = [
+  "E501", # 行太長：交給 formatter 處理，中文註解常會超過
+]
+
+[lint.per-file-ignores]
+# FastAPI 的寫法就是在參數預設值裡呼叫 Depends()、Query()
+"api/app/routers/*.py" = ["B008"]
+
+[lint.isort]
+known-first-party = ["app"]
