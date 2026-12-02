@@ -3,7 +3,7 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from pymongo.errors import PyMongoError
 
 from app.db import INCIDENTS, get_db
@@ -51,6 +51,20 @@ app.include_router(incidents.router)
 
 @app.get("/health", tags=["system"])
 def health() -> dict:
-    """健康檢查。只確認 API 行程活著，不檢查資料庫，
-    避免 MongoDB 短暫斷線時 K8s 把 API 也一起重啟（liveness probe 會打這裡）。"""
+    """liveness：只確認 API 行程活著。失敗時 K8s 會重啟 Pod。
+
+    不檢查資料庫：MongoDB 短暫斷線時，重啟 API 也修不好，只會越弄越亂。"""
+    return {"status": "ok"}
+
+
+@app.get("/ready", tags=["system"])
+def ready(response: Response) -> dict:
+    """readiness：確認連得到 MongoDB，可以處理請求。失敗時 K8s 不重啟，只是暫時不把流量送進來。
+
+    Redis 不檢查：它只是報告快取，連不上也能正常運作。"""
+    try:
+        get_db().command("ping")
+    except PyMongoError:
+        response.status_code = 503
+        return {"status": "unavailable", "mongo": "down"}
     return {"status": "ok"}

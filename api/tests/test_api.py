@@ -15,6 +15,7 @@ import mongomock
 import pytest
 import redis
 from fastapi.testclient import TestClient
+from pymongo.errors import ServerSelectionTimeoutError
 
 from app import main
 from app.agent.mock_llm import MOCK_MODEL, MockAnthropic
@@ -87,6 +88,29 @@ def detect_latency_sample(client) -> dict:
 
 def test_health(client):
     assert client.get("/health").json() == {"status": "ok"}
+
+
+class FakeMongo:
+    def __init__(self, up: bool):
+        self.up = up
+
+    def command(self, name):
+        if not self.up:
+            raise ServerSelectionTimeoutError("連不上")
+        return {"ok": 1}
+
+
+def test_ready_depends_on_mongo(client, monkeypatch):
+    monkeypatch.setattr(main, "get_db", lambda: FakeMongo(up=True))
+    assert client.get("/ready").status_code == 200
+
+    # MongoDB 連不上：回 503，K8s 就暫時不把流量送給這個 Pod（但不會重啟它）
+    monkeypatch.setattr(main, "get_db", lambda: FakeMongo(up=False))
+    res = client.get("/ready")
+    assert res.status_code == 503
+    assert res.json()["mongo"] == "down"
+    # liveness 不受影響
+    assert client.get("/health").status_code == 200
 
 
 def test_samples_listed_and_loadable(client):
