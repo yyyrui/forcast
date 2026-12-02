@@ -8,6 +8,38 @@
 
 ---
 
+## 範圍：最小版
+
+這是實習求職用的作品。原本的一個月計畫還包含 Prometheus、預測式警示、一鍵回滾等功能，後來刻意砍成最小版：**每個用到的技術都要能講清楚為什麼用、怎麼運作，比功能多更重要。**
+
+**已完成**
+
+- [x] 統計異常偵測（STL + robust z-score），相鄰異常點合併成事件
+- [x] 偵測評估：NAB 與模擬資料上的 recall、precision、誤報率
+- [x] AI agent 調查：Claude tool use，查指標、log、部署紀錄，寫出事件報告；沒有 API key 時用 mock LLM
+- [x] runbook 知識庫（RAG，BM25 檢索）：agent 調查時搜尋，Discord 通知附上建議的 runbook
+- [x] 規則式部署關聯：事件前 15 分鐘內有部署就標出版本
+- [x] Discord 推播：異常指標、時段、相關部署、建議的 runbook、報告連結
+- [x] 測試：100 個，覆蓋率 90%；API 測試用假的 MongoDB、Redis 與 LLM，不需要任何外部服務
+- [x] CI（GitHub Actions）：ruff → pytest + 覆蓋率 → 建 image → Trivy 漏洞掃描
+
+**接下來（只做這些）**
+
+- [ ] main 設 branch protection：CI 沒過的 PR 合併不進去
+- [ ] 簡化架構：拿掉 Redis 和 worker，調查改用 FastAPI 的 BackgroundTasks 在背景執行，服務從 5 個減成 3 個
+- [ ] Kubernetes（kind）最小部署：api、frontend、MongoDB；API key 與 webhook 網址放 Secret；API 加 readiness / liveness probe
+- [ ] README 收尾、3 分鐘示範影片、面試準備筆記
+
+**刻意不做**（理由：超出實習作品需要的範圍，做了也很難在面試時講透）
+
+- 推 image 到 GHCR、ArgoCD：kind 跑在本機，直接把 image 載入叢集就好
+- Prometheus 收集真實指標、K8s CronJob 定期偵測
+- 預測式警示（ETS）、conformal 門檻
+- 一鍵回滾、「壞版本」示範、部署紀錄改讀 K8s 版本歷史
+- RAG 擴充（向量資料庫、事件記憶）、Helm、Istio、公有雲
+
+---
+
 ## 功能
 
 - 上傳指標 CSV（`timestamp`、`value`），或一鍵載入內建的模擬監控資料
@@ -18,6 +50,7 @@
 - agent 可以搜尋 runbook 知識庫（RAG），用團隊的確認步驟與處理方式寫建議；`RAG_ENABLED=false` 可關掉來比較
 - 同一個事件的報告存在 Redis，重新上傳同樣的資料不會重複呼叫 LLM
 - 沒有 API key 時自動改用 mock LLM，照樣能跑完整個流程
+- 新事件推播到 Discord：指標、時段、相關部署、建議的 runbook，點連結直接打開報告
 
 ## 設計原則：偵測交給統計，agent 只負責調查
 
@@ -38,10 +71,10 @@
                                     ├──> agent ──> Claude API（tool use）
                                     │      ├──> 工具：查指標、搜尋 log、查部署紀錄
                                     │      └──> 工具：搜尋 runbook（RAG，BM25 索引在 worker 記憶體裡）
+                                    ├──> 新事件推播到 Discord（調查前先送）
                                     └──> 報告寫回 MongoDB
 
-GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
-              （lint、測試、掃描）  （image）   （ArgoCD 自動同步，選做）
+PR ──> GitHub Actions（ruff、pytest、覆蓋率、建 image、Trivy）──> 綠燈才能合併進 main
 ```
 
 一次偵測與調查的流程：
@@ -68,8 +101,9 @@ GitHub repo ──> GitHub Actions ──> GHCR ──> Kubernetes（kind）
 | 資料庫 | MongoDB |
 | 快取 / 佇列 | Redis |
 | 容器 | Docker、Docker Compose |
-| 部署 | Kubernetes（kind）、ArgoCD（選做） |
-| CI/CD | GitHub Actions、pytest、ruff、Trivy、GHCR |
+| 通知 | Discord webhook（標準庫 urllib） |
+| 部署 | Kubernetes（kind） |
+| CI | GitHub Actions、ruff、pytest、pytest-cov、Trivy |
 
 ## 專案結構
 
@@ -91,6 +125,7 @@ forcast/
 │   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
 │   │   │   ├── detector.py     # 異常偵測（STL + robust z-score）
 │   │   │   ├── deployments.py  # 部署紀錄與規則式部署關聯
+│   │   │   ├── notifier.py     # Discord 推播
 │   │   │   └── evaluation.py   # 對照已知異常算 recall、precision、誤報
 │   │   ├── agent/
 │   │   │   ├── runner.py       # agent 主迴圈：呼叫 LLM、執行工具
@@ -99,7 +134,7 @@ forcast/
 │   │   │   └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
 │   │   └── rag/
 │   │       └── retriever.py    # runbook 載入、切段、BM25 檢索
-│   ├── tests/                  # pytest：偵測器、偵測評估、CSV、agent 迴圈、檢索評估
+│   ├── tests/                  # pytest：偵測器、評估、CSV、agent、檢索、推播、API 與 worker 整合測試
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   └── Dockerfile              # API 與 worker 共用
@@ -118,8 +153,9 @@ forcast/
 │   ├── generate_simulated_data.py
 │   ├── download_nab.py
 │   └── evaluate.py             # 在 NAB 與模擬資料上評估偵測器
-├── k8s/                        # 第 3 週
-├── .github/workflows/          # 第 2 週
+├── k8s/                        # 待做：kind 部署設定
+├── .github/workflows/ci.yml    # CI：ruff、pytest、覆蓋率、建 image、Trivy
+├── ruff.toml                   # lint 與排版規則
 ├── docker-compose.yml
 ├── .env.example
 └── README.md
@@ -154,6 +190,14 @@ LLM_MODEL=claude-haiku-5-5     # 開發用便宜的小模型；要更好的推�
 ```
 
 然後 `docker compose up -d` 重新啟動。每份報告都會記錄 token 用量，方便估算費用。
+
+### Discord 推播
+
+1. 自己建一個 Discord 伺服器與頻道（例如 `#aiops-alerts`）
+2. 頻道設定 → 整合 → Webhook → 新 Webhook → 複製網址
+3. 貼到 `.env` 的 `DISCORD_WEBHOOK_URL=`，然後 `docker compose up -d`
+
+webhook 網址等同密碼（拿到的人都能往頻道發訊息），只放 `.env`，不進 Git。每個事件只推播一次，按「重新調查」不會重送；推播失敗只記在事件上，不影響調查。
 
 ## 模擬資料
 
@@ -215,23 +259,26 @@ STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的�
 
 ## 部署到 Kubernetes（kind）
 
-> 第 3 週完成。
+> 待做（見上面「範圍」）。
 
-## CI/CD 流程
+## CI 流程
 
-> 第 2 週完成。規劃：
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml)，每個 PR 與合併進 main 時自動執行：
 
-1. **lint**：ruff 檢查程式碼風格
-2. **測試**：pytest，LLM 一律用 mock（不花錢、結果固定），覆蓋率低於 70% 即失敗
-3. **建置與掃描**：建 Docker image，Trivy 掃描，有 CRITICAL 弱點即失敗
-4. **推送**（僅限 `main`）：image 推到 GHCR，tag 為 commit SHA
+1. **ruff**：程式碼風格與常見錯誤（沒用到的 import、可變的預設參數等），規則在 `ruff.toml`
+2. **pytest + 覆蓋率**：LLM 一律用 mock，MongoDB 與 Redis 用記憶體裡的假版本（mongomock、fakeredis），不需要啟動任何服務；覆蓋率低於 80% 即失敗（目前 90%）
+3. **建 image**：api 與 frontend，tag 用 commit SHA
+4. **Trivy**：掃描 image 裡的已知漏洞，有「已經有修補版本」的 CRITICAL 即失敗
+
+第三方 action 都固定在 commit SHA，不用 `@v7` 這種 tag：tag 可以被改指到別的程式碼，SHA 不行。
 
 ## 在本機跑測試
 
 ```bash
 cd api
 pip install -r requirements-dev.txt
-pytest
+ruff check .. && ruff format --check ..   # 和 CI 一樣的 lint
+pytest --cov=app                          # 測試與覆蓋率
 ```
 
 ## 設計決策
@@ -246,7 +293,9 @@ pytest
 - **為什麼工具回傳要壓縮**：工具結果會整段送進 LLM，每個 token 都要錢。log 依樣式分組計數（100 筆同樣的錯誤只佔一行），指標降採樣成 36 段並附上前一天同時段當基準。
 - **為什麼每次偵測最多 10 個事件、每次調查最多 8 回合**：每個事件、每個回合都是 LLM 費用，要有上限。
 - **為什麼用 kind 而不是雲端 K8s**：免費、可在筆電上重現，任何人都能照 README 跑起來。
-- **為什麼這次不做 Istio**：設定與資源需求都高，一個月的時程內優先把 CI/CD 與 K8s 做完整。
+- **為什麼砍成最小版**：見上面「範圍」。功能越多，每個都講不透；寧可少做，每一個都說得出取捨。
+- **為什麼推播在調查之前送**：值班的人越早知道越好，不用等 LLM 跑完；報告完成後點通知裡的連結就能看。用 MongoDB 的原子更新搶 `notified_at`，同一個事件只會送一次。
+- **為什麼 CI 的 Trivy 只擋「已有修補」的 CRITICAL**：還沒有修補版本的漏洞，升級也解決不了，擋下來只會讓所有 PR 卡住；有修補的就要升級 base image。
 
 ## 踩坑紀錄
 
@@ -258,13 +307,12 @@ pytest
 | worker 一直報 `Timeout reading from socket` | `BRPOP` 會阻塞等待 5 秒，socket 讀取逾時和它差不多長，等任務時被誤判成斷線 | socket 逾時設成 10 秒，比 BRPOP 等待時間長 |
 | API 容器重建後，前端回 502 Bad Gateway | Nginx 的 `proxy_pass` 寫死主機名稱時只在啟動時查一次 IP，API 換 IP 後還打舊的 | 改用 `resolver` + 變數動態解析；DNS 伺服器由官方 image 從 `resolv.conf` 讀出，Docker 與 K8s 都適用 |
 | `docker compose up` 報 `pull access denied for aiops-api` | worker 只寫 `image` 沒寫 `build`，compose 以為要去 Docker Hub 下載 | worker 也寫上同樣的 `build`，第二次建置會命中快取 |
+| 覆蓋率只有 68%，API 路由完全沒測到 | 路由要連 MongoDB 與 Redis，原本的測試只測得到純函式 | 用 FastAPI 的 `dependency_overrides` 換成 mongomock 與 fakeredis，路由程式本身不用改，覆蓋率到 90% |
+| Trivy 掃出 frontend 有 3 個 CRITICAL 漏洞 | `nginx:1.27-alpine` 的 OpenSSL、brotli 是舊版 | 換成 `nginx:1.30-alpine` |
 
 ## 未來工作
 
-- RAG 擴充：向量或混合檢索、把調查完的報告也存進知識庫（事件記憶）
-- 部署紀錄改接自己的 GitHub Actions 紀錄，log 改接 Loki、指標改接 Prometheus
-- 可靠佇列：改用 `BLMOVE` 把任務移到處理中清單，worker 當掉時任務不會遺失
-- 用 prompt caching 降低多回合調查的輸入 token 費用
-- 用 Istio 做金絲雀發布，新版模型先接 10% 流量
-- 改用 Helm 管理 K8s 設定
-- 部署到公有雲（GKE 或 EKS）
+見上面「範圍」的「刻意不做」。另外：
+
+- prompt caching 降低多回合調查的輸入 token 費用
+- 部署紀錄改接 GitHub Actions 或 K8s 的真實紀錄（目前是模擬資料）
