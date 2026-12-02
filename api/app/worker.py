@@ -21,6 +21,7 @@ from app.cache import get_queue, get_report_cache
 from app.config import settings
 from app.db import INCIDENTS, get_db
 from app.rag.retriever import RunbookRetriever, get_retriever
+from app.services.notifier import DiscordNotifier, NotifyError
 
 logger = logging.getLogger("worker")
 
@@ -56,6 +57,40 @@ def make_retriever() -> RunbookRetriever | None:
     return retriever
 
 
+def make_notifier() -> DiscordNotifier | None:
+    """有設定 DISCORD_WEBHOOK_URL 才推播。
+    建議的 runbook 一律從知識庫找：RAG_ENABLED 只決定 agent 能不能搜尋，不影響通知。"""
+    if not settings.discord_webhook_url:
+        logger.info("沒有設定 DISCORD_WEBHOOK_URL：不推播")
+        return None
+    logger.info("新事件會推播到 Discord，報告連結開頭 %s", settings.public_base_url)
+    return DiscordNotifier(settings.discord_webhook_url, settings.public_base_url, get_retriever())
+
+
+def notify_new_incident(incident: dict, db, notifier: DiscordNotifier | None) -> None:
+    """每個事件只推播一次。
+
+    先在 MongoDB 搶下 notified_at 再送：notified_at 是空的才寫得進去（原子操作），
+    就算開了好幾個 worker、或同一個事件被重新調查，也只有第一個搶到的會送出。
+    """
+    if notifier is None:
+        return
+    claimed = db[INCIDENTS].update_one(
+        {"_id": incident["_id"], "notified_at": None},  # None 也會比對到「沒有這個欄位」
+        {"$set": {"notified_at": datetime.now(UTC)}},
+    )
+    if claimed.modified_count == 0:
+        return
+    try:
+        notifier.notify(incident)
+    except NotifyError as exc:
+        # 不重送：失敗多半是網址錯了或被限流，重送只會更糟。記在事件上，方便排查
+        logger.error("事件 %s 推播失敗：%s", incident["_id"], exc)
+        db[INCIDENTS].update_one({"_id": incident["_id"]}, {"$set": {"notify_error": str(exc)}})
+    else:
+        logger.info("事件 %s 已推播到 Discord", incident["_id"])
+
+
 def report_cache_key(incident: dict, retriever: RunbookRetriever | None) -> str:
     """報告快取的 key = 事件指紋 + 知識庫版本。
     runbook 改了、或 RAG 開關切換時，key 跟著變，不會拿到用舊知識庫（或沒有知識庫）寫的報告。"""
@@ -78,12 +113,24 @@ def _error_message(exc: Exception) -> str:
     return f"調查失敗：{type(exc).__name__}"
 
 
-def process(task: dict, db, cache, client, model: str, retriever: RunbookRetriever | None = None) -> None:
+def process(
+    task: dict,
+    db,
+    cache,
+    client,
+    model: str,
+    retriever: RunbookRetriever | None = None,
+    notifier: DiscordNotifier | None = None,
+) -> None:
     incident_id = task["incident_id"]
     incident = db[INCIDENTS].find_one({"_id": incident_id})
     if incident is None:
         logger.warning("事件 %s 不存在，略過", incident_id)
         return
+
+    # 先推播再調查：值班的人不用等 LLM 跑完才知道出事了。按「重新調查」不會再推一次
+    if not task.get("force"):
+        notify_new_incident(incident, db, notifier)
 
     # 報告快取：同一個事件（同指標、同時段）在同一版知識庫下調查過，就直接用，不再呼叫 LLM
     cache_key = report_cache_key(incident, retriever)
@@ -133,6 +180,7 @@ def main() -> None:
     cache = get_report_cache()
     client, model = make_llm_client()
     retriever = make_retriever()
+    notifier = make_notifier()
     logger.info("worker 啟動，模型：%s，資料夾：%s", model, settings.data_dir)
 
     while not _stopping:
@@ -145,7 +193,7 @@ def main() -> None:
             continue
         if task is not None:
             logger.info("開始調查事件 %s（%s）", task["incident_id"], datetime.now(UTC).isoformat())
-            process(task, db, cache, client, model, retriever)
+            process(task, db, cache, client, model, retriever, notifier)
 
     logger.info("worker 結束")
 

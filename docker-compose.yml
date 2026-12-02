@@ -19,6 +19,10 @@ x-app-env: &app-env
   LLM_MODEL: ${LLM_MODEL:-claude-haiku-5-5}
   # RAG：agent 調查時可以搜尋 data/knowledge/runbooks 的維運手冊；設 false 用來比較沒有知識庫時的報告
   RAG_ENABLED: ${RAG_ENABLED:-true}
+  # Discord 推播：留空就不推播。網址等同密碼，只放在 .env（不進 Git）
+  DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+  # 推播訊息裡「查看報告」連結的開頭，也就是瀏覽器打開前端的網址
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
 
 services:
   mongo:

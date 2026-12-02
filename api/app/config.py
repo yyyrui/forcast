@@ -28,6 +28,10 @@ class Settings:
     report_cache_ttl_seconds: int
     # RAG：agent 調查時能不能搜尋 runbook 知識庫。關掉可以比較「有沒有知識庫」報告差在哪
     rag_enabled: bool
+    # Discord 推播：webhook 網址等同密碼，放 .env / K8s Secret；空字串 = 不推播
+    discord_webhook_url: str
+    # 推播訊息裡「查看報告」連結的網址開頭（使用者瀏覽器打開前端的網址）
+    public_base_url: str
 
     @property
     def runbook_dir(self) -> Path:
@@ -56,6 +60,8 @@ def load_settings() -> Settings:
         llm_model=os.getenv("LLM_MODEL", "claude-haiku-5-5"),
         report_cache_ttl_seconds=int(os.getenv("REPORT_CACHE_TTL_SECONDS", str(7 * 24 * 3600))),
         rag_enabled=os.getenv("RAG_ENABLED", "true").strip().lower() in ("1", "true", "yes"),
+        discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
+        public_base_url=os.getenv("PUBLIC_BASE_URL", "http://localhost:8080"),
     )
 
 
