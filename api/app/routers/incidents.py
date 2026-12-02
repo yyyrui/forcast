@@ -5,13 +5,12 @@ GET  /incidents/{id}               單一事件，含完整報告
 POST /incidents/{id}/investigate   重新調查（略過報告快取，一定重新呼叫 LLM）
 """
 
-import redis
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pymongo import DESCENDING
 from pymongo.database import Database
 
-from app.cache import TaskQueue, get_queue
 from app.db import INCIDENTS, get_db
+from app.investigation import Investigator, get_investigator
 from app.schemas import IncidentOut, IncidentSummary
 
 router = APIRouter(tags=["incidents"])
@@ -45,21 +44,19 @@ def get_incident(incident_id: str, db: Database = Depends(get_db)) -> IncidentOu
 @router.post("/incidents/{incident_id}/investigate", response_model=IncidentOut, status_code=202)
 def reinvestigate(
     incident_id: str,
+    background_tasks: BackgroundTasks,
     db: Database = Depends(get_db),
-    queue: TaskQueue = Depends(get_queue),
+    investigator: Investigator = Depends(get_investigator),
 ) -> IncidentOut:
     doc = db[INCIDENTS].find_one({"_id": incident_id})
     if doc is None:
         raise HTTPException(status_code=404, detail="找不到這個事件")
     if doc["status"] in ("queued", "investigating"):
-        raise HTTPException(status_code=409, detail="這個事件正在排隊或調查中")
-
-    try:
-        queue.enqueue(incident_id, force=True)
-    except redis.RedisError as exc:
-        raise HTTPException(status_code=503, detail="調查佇列暫時無法使用") from exc
+        raise HTTPException(status_code=409, detail="這個事件正在等待或進行調查")
 
     db[INCIDENTS].update_one({"_id": incident_id}, {"$set": {"status": "queued", "report": None, "error": None}})
+    # force=True：略過報告快取，一定重新呼叫 LLM
+    background_tasks.add_task(investigator.run, incident_id, force=True)
     doc = db[INCIDENTS].find_one({"_id": incident_id})
     # 202 Accepted：請求已接受，但工作還沒做完，稍後再查
     return IncidentOut(incident_id=doc["_id"], **doc)

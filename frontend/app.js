@@ -13,7 +13,7 @@ let chart = null;
 let pollTimer = null;
 let waitingIncidentId = null; // 報告面板打開了、但還在調查中的事件
 
-const STATUS_TEXT = { queued: "排隊中", investigating: "調查中", done: "完成", failed: "失敗" };
+const STATUS_TEXT = { queued: "等待中", investigating: "調查中", done: "完成", failed: "失敗" };
 const CONFIDENCE_TEXT = { high: "高", medium: "中", low: "低" };
 
 // 統一處理 API 回應：失敗時把後端的 detail 訊息拿出來顯示

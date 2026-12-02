@@ -1,4 +1,3 @@
-# API 與 worker 共用這個 image，只是啟動指令不同（見 docker-compose.yml）
 # build context 是 repo 根目錄（因為要把 data/simulated 一起打包），所以路徑都從根目錄算起
 FROM python:3.12-slim
 
@@ -28,6 +27,5 @@ USER appuser
 
 EXPOSE 8000
 
-# 預設啟動 API；worker 在 compose 裡用 command 覆蓋成 python -m app.worker
 # 0.0.0.0：接受容器外部的連線（預設 127.0.0.1 只有容器自己連得到）
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

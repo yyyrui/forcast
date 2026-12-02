@@ -56,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # api 與 worker 共用同一個 image；frontend 是 Nginx + 靜態檔
+        # api 是 FastAPI；frontend 是 Nginx + 靜態檔
         include:
           - name: api
             context: .

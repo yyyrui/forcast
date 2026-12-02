@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 # Discord 會擋掉 Python 預設的 User-Agent（Python-urllib/3.x），回 403，所以要自己設
 USER_AGENT = "aiops-incident-bot/1.0"
 TIMEOUT_SECONDS = 10
-MAX_RETRY_WAIT_SECONDS = 10  # 被限流（429）時最多等這麼久再重試一次，避免卡住 worker
+MAX_RETRY_WAIT_SECONDS = 10  # 被限流（429）時最多等這麼久再重試一次，避免拖住調查
 SUGGESTED_RUNBOOKS = 2
 
 COLOR_SPIKE = 0xDC2626  # 紅：指標升高

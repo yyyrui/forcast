@@ -2,7 +2,7 @@
 
 監控指標出現異常時，由 AI agent 自動查詢同時段的其他指標、錯誤 log 與部署紀錄，並搜尋團隊的維運手冊（runbook），寫出一份「可能原因、證據、建議處理」的事件報告，取代工程師半夜爬 log 的第一輪調查。
 
-後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，runbook 檢索（RAG）用 BM25，背景任務透過 Redis 佇列交給 worker 執行。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
+後端以 FastAPI 撰寫，偵測用統計方法（STL 分解 + robust z-score），調查用 Claude API 的 tool use，runbook 檢索（RAG）用 BM25，偵測完在背景（FastAPI BackgroundTasks）調查，報告用 Redis 快取。全部用 Docker 容器化，透過 GitHub Actions 自動測試與掃描，最後部署到 Kubernetes。
 
 > 這個專案一開始是需求預測服務（ETS 預測 + 80% 區間），之後重構成 AIOps。因為模型、API、基礎設施從一開始就分開，重構時只換掉偵測與調查的部分，Docker、MongoDB、部署方式都沿用。過程見 Git 紀錄。
 
@@ -20,14 +20,14 @@
 - [x] runbook 知識庫（RAG，BM25 檢索）：agent 調查時搜尋，Discord 通知附上建議的 runbook
 - [x] 規則式部署關聯：事件前 15 分鐘內有部署就標出版本
 - [x] Discord 推播：異常指標、時段、相關部署、建議的 runbook、報告連結
-- [x] 測試：100 個，覆蓋率 90%；API 測試用假的 MongoDB、Redis 與 LLM，不需要任何外部服務
+- [x] 測試：101 個，覆蓋率 93%；API 測試用假的 MongoDB、Redis 與 LLM，不需要任何外部服務
 - [x] CI（GitHub Actions）：ruff → pytest + 覆蓋率 → 建 image → Trivy 漏洞掃描
+- [x] 簡化架構：拿掉 worker 與 Redis 佇列，調查改用 FastAPI 的 BackgroundTasks；Redis 只留報告快取。服務從 5 個減成 4 個
 
 **接下來（只做這些）**
 
 - [ ] main 設 branch protection：CI 沒過的 PR 合併不進去
-- [ ] 簡化架構：拿掉 Redis 和 worker，調查改用 FastAPI 的 BackgroundTasks 在背景執行，服務從 5 個減成 3 個
-- [ ] Kubernetes（kind）最小部署：api、frontend、MongoDB；API key 與 webhook 網址放 Secret；API 加 readiness / liveness probe
+- [ ] Kubernetes（kind）最小部署：api、frontend、MongoDB、Redis；API key 與 webhook 網址放 Secret；API 加 readiness / liveness probe
 - [ ] README 收尾、3 分鐘示範影片、面試準備筆記
 
 **刻意不做**（理由：超出實習作品需要的範圍，做了也很難在面試時講透）
@@ -64,15 +64,14 @@
 
 ```
 瀏覽器 ──> 前端（Nginx） ──> API（FastAPI）──┬──> MongoDB（資料集、事件、報告）
-                                             └──> Redis（調查佇列、報告快取）
-                                                     │
-                                  worker ◄───────────┘  取出任務
-                                    │
-                                    ├──> agent ──> Claude API（tool use）
-                                    │      ├──> 工具：查指標、搜尋 log、查部署紀錄
-                                    │      └──> 工具：搜尋 runbook（RAG，BM25 索引在 worker 記憶體裡）
-                                    ├──> 新事件推播到 Discord（調查前先送）
-                                    └──> 報告寫回 MongoDB
+                                  │           └──> Redis（報告快取）
+                                  │
+                                  └─ 背景調查（BackgroundTasks，回應送出後才執行）
+                                       ├──> 新事件推播到 Discord（調查前先送）
+                                       ├──> agent ──> Claude API（tool use）
+                                       │      ├──> 工具：查指標、搜尋 log、查部署紀錄
+                                       │      └──> 工具：搜尋 runbook（RAG，BM25 索引在 API 記憶體裡）
+                                       └──> 報告寫回 MongoDB 與 Redis
 
 PR ──> GitHub Actions（ruff、pytest、覆蓋率、建 image、Trivy）──> 綠燈才能合併進 main
 ```
@@ -81,12 +80,12 @@ PR ──> GitHub Actions（ruff、pytest、覆蓋率、建 image、Trivy）─�
 
 1. 前端送出 `POST /api/detections`，Nginx 轉給 API
 2. API 從 MongoDB 讀資料，用 STL + robust z-score 偵測異常（約 1 秒，同步完成）
-3. 每個事件用規則標出相關部署，寫進 MongoDB（狀態 `queued`），事件 ID 丟進 Redis 佇列，API 立刻回應
-4. worker 從佇列取出事件，先查 Redis 有沒有同一事件的報告；沒有就啟動 agent
+3. 每個事件用規則標出相關部署，寫進 MongoDB（狀態 `queued`），API 立刻回應
+4. 回應送出後，背景逐一調查新事件：先推播到 Discord，再查 Redis 有沒有同一事件的報告；沒有就啟動 agent
 5. agent 呼叫 Claude，Claude 決定要查哪些工具；我們執行工具、把結果送回去，直到它呼叫 `submit_report`。通常先查指標、log、部署紀錄，再用錯誤 log 的內容搜尋 runbook
 6. 報告寫回 MongoDB 與 Redis，前端輪詢 `GET /api/incidents` 看到狀態變成「完成」
 
-為什麼要佇列：agent 呼叫 LLM 一次要幾秒到幾十秒，一次偵測可能有好幾個事件，不能讓 API 卡著等。
+為什麼要在背景跑：agent 呼叫 LLM 一次要幾秒到幾十秒，一次偵測可能有好幾個事件，不能讓 API 卡著等。
 
 ## 技術選擇
 
@@ -96,10 +95,10 @@ PR ──> GitHub Actions（ruff、pytest、覆蓋率、建 image、Trivy）─�
 | 異常偵測 | statsmodels STL + robust z-score |
 | AI agent | Anthropic Python SDK（tool use，自己寫迴圈），預設模型 `claude-haiku-5-5` |
 | RAG 知識庫 | Markdown runbook（固定模板）+ rank-bm25 關鍵字檢索 |
-| 背景任務 | Redis list 佇列 + worker（和 API 共用同一個 image） |
+| 背景任務 | FastAPI BackgroundTasks |
 | 前端 | HTML、JavaScript、Chart.js、Nginx |
 | 資料庫 | MongoDB |
-| 快取 / 佇列 | Redis |
+| 報告快取 | Redis |
 | 容器 | Docker、Docker Compose |
 | 通知 | Discord webhook（標準庫 urllib） |
 | 部署 | Kubernetes（kind） |
@@ -112,14 +111,14 @@ forcast/
 ├── api/
 │   ├── app/
 │   │   ├── main.py             # FastAPI 入口，註冊路由與 /health
-│   │   ├── worker.py           # 背景 worker：從 Redis 取任務交給 agent
+│   │   ├── investigation.py    # 背景調查：推播 → 查快取 → agent → 寫回報告
 │   │   ├── config.py           # 從環境變數讀取設定
 │   │   ├── db.py               # MongoDB 連線
-│   │   ├── cache.py            # Redis：調查佇列與報告快取
+│   │   ├── cache.py            # Redis 報告快取
 │   │   ├── schemas.py          # API 輸入輸出格式（Pydantic）
 │   │   ├── routers/
 │   │   │   ├── datasets.py     # POST /datasets、範例資料
-│   │   │   ├── detections.py   # POST /detections：偵測並把事件排入佇列
+│   │   │   ├── detections.py   # POST /detections：偵測，並在背景調查新事件
 │   │   │   └── incidents.py    # 查詢事件與報告、重新調查
 │   │   ├── services/
 │   │   │   ├── csv_loader.py   # CSV 讀取與格式檢查
@@ -134,10 +133,10 @@ forcast/
 │   │   │   └── mock_llm.py     # 假的 LLM（測試與沒有 API key 時使用）
 │   │   └── rag/
 │   │       └── retriever.py    # runbook 載入、切段、BM25 檢索
-│   ├── tests/                  # pytest：偵測器、評估、CSV、agent、檢索、推播、API 與 worker 整合測試
+│   ├── tests/                  # pytest：偵測器、評估、CSV、agent、檢索、推播、API 整合測試
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
-│   └── Dockerfile              # API 與 worker 共用
+│   └── Dockerfile
 ├── frontend/
 │   ├── index.html
 │   ├── app.js                  # 選資料、偵測、畫圖、輪詢報告
@@ -252,7 +251,7 @@ STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的�
 | GET | `/samples` | 內建範例指標清單 |
 | POST | `/datasets` | 上傳 CSV，回傳 `dataset_id` |
 | POST | `/datasets/samples/{name}` | 載入內建範例 |
-| POST | `/detections` | 偵測異常，事件排入調查佇列 |
+| POST | `/detections` | 偵測異常，新事件在背景調查 |
 | GET | `/incidents` | 列出事件與規則找到的相關部署（可用 `dataset_id` 篩選） |
 | GET | `/incidents/{id}` | 單一事件與完整報告 |
 | POST | `/incidents/{id}/investigate` | 重新調查（略過報告快取） |
@@ -266,7 +265,7 @@ STL 的參數（seasonal=31 + jump、至少 2 點）是調參時比較選定的�
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，每個 PR 與合併進 main 時自動執行：
 
 1. **ruff**：程式碼風格與常見錯誤（沒用到的 import、可變的預設參數等），規則在 `ruff.toml`
-2. **pytest + 覆蓋率**：LLM 一律用 mock，MongoDB 與 Redis 用記憶體裡的假版本（mongomock、fakeredis），不需要啟動任何服務；覆蓋率低於 80% 即失敗（目前 90%）
+2. **pytest + 覆蓋率**：LLM 一律用 mock，MongoDB 與 Redis 用記憶體裡的假版本（mongomock、fakeredis），不需要啟動任何服務；覆蓋率低於 80% 即失敗（目前 93%）
 3. **建 image**：api 與 frontend，tag 用 commit SHA
 4. **Trivy**：掃描 image 裡的已知漏洞，有「已經有修補版本」的 CRITICAL 即失敗
 
@@ -287,8 +286,8 @@ pytest --cov=app                          # 測試與覆蓋率
 - **為什麼部署關聯用規則，不交給 agent**：「事件前 15 分鐘內有部署」結果可重現、說得出依據，也不花 LLM 費用。限制是它只代表時間吻合，不代表因果：部署剛好和流量活動同時發生，規則一樣會標上，所以前端寫明「只代表時間吻合」，判斷因果交給人或 agent 報告。
 - **為什麼 agent 自己寫迴圈，不用 LangChain**：只有 3 個工具，官方 SDK 的 tool use 就夠用。迴圈約 60 行，每一步都看得到，出問題時好查。
 - **為什麼 RAG 用 BM25，不用向量資料庫**：runbook 只有十幾份，查詢多半是錯誤訊息這種精確字詞，關鍵字檢索就夠準，也不需要另外的服務或 embedding API key；知識庫打包進 image，改 runbook 和改程式碼一樣要過 CI。
-- **為什麼 Redis 從快取改成佇列**：預測服務的計算不到 1 秒，快取的價值有限；agent 一次要幾秒到幾十秒，必須放到背景。Redis 同時保留「報告快取」的角色，避免同一事件重複花 LLM 費用。
-- **為什麼 worker 和 API 共用同一個 image**：兩者永遠是同一版程式碼，K8s 上可以各自調整副本數。
+- **為什麼用 BackgroundTasks，不用 worker + Redis 佇列**：原本的版本有獨立的 worker 從 Redis 佇列取任務，後來簡化掉了。這個作品一次只有一個使用者、幾個事件，BackgroundTasks 就夠用，少一個服務、少一套佇列程式。代價是 API 重新啟動時，做到一半的調查會中斷，所以 API 啟動時會把停在「等待中／調查中」的事件標成失敗，使用者按「重新調查」即可。事件量變大、或要開多個 API 副本時，再拆回 worker + 佇列。
+- **為什麼還留著 Redis**：報告快取。同一個事件（同指標、同時段、同一版知識庫）調查過就直接用，不重複花 LLM 費用；設了 7 天 TTL 會自己過期。Redis 掛掉時只是沒有快取，調查照常進行。
 - **為什麼要有 mock LLM**：CI 每次跑都呼叫真的 API 會花錢，結果也不固定；沒有 API key 的人也能照 README 跑起來看到完整流程。mock 走同樣的迴圈與工具，測試才有意義。
 - **為什麼工具回傳要壓縮**：工具結果會整段送進 LLM，每個 token 都要錢。log 依樣式分組計數（100 筆同樣的錯誤只佔一行），指標降採樣成 36 段並附上前一天同時段當基準。
 - **為什麼每次偵測最多 10 個事件、每次調查最多 8 回合**：每個事件、每個回合都是 LLM 費用，要有上限。
@@ -304,9 +303,7 @@ pytest --cov=app                          # 測試與覆蓋率
 | 前端顯示的時間比實際早 8 小時 | MongoDB 讀回的 datetime 預設不帶時區，前端把它當成本地時間 | `MongoClient(..., tz_aware=True)`，API 回傳的時間會帶時區 |
 | Windows 上 commit 的檔案變成 CRLF 換行 | Git for Windows 預設 `core.autocrlf=true`，進到 Linux 容器的設定檔或腳本可能出錯 | 加 `.gitattributes`（`* text=auto eol=lf`）統一用 LF |
 | 3 天的資料偵測出整天都是異常 | 5 分鐘資料的每日週期是 288 點，3 天時每個時段只有 3 個點估季節性，STL 過度擬合，殘差幾乎都是 0，MAD 極小，一點偏差就被放大 | 模擬資料延長到 14 天；少於 4 個週期就不用 STL，改用滾動中位數 |
-| worker 一直報 `Timeout reading from socket` | `BRPOP` 會阻塞等待 5 秒，socket 讀取逾時和它差不多長，等任務時被誤判成斷線 | socket 逾時設成 10 秒，比 BRPOP 等待時間長 |
 | API 容器重建後，前端回 502 Bad Gateway | Nginx 的 `proxy_pass` 寫死主機名稱時只在啟動時查一次 IP，API 換 IP 後還打舊的 | 改用 `resolver` + 變數動態解析；DNS 伺服器由官方 image 從 `resolv.conf` 讀出，Docker 與 K8s 都適用 |
-| `docker compose up` 報 `pull access denied for aiops-api` | worker 只寫 `image` 沒寫 `build`，compose 以為要去 Docker Hub 下載 | worker 也寫上同樣的 `build`，第二次建置會命中快取 |
 | 覆蓋率只有 68%，API 路由完全沒測到 | 路由要連 MongoDB 與 Redis，原本的測試只測得到純函式 | 用 FastAPI 的 `dependency_overrides` 換成 mongomock 與 fakeredis，路由程式本身不用改，覆蓋率到 90% |
 | Trivy 掃出 frontend 有 3 個 CRITICAL 漏洞 | `nginx:1.27-alpine` 的 OpenSSL、brotli 是舊版 | 換成 `nginx:1.30-alpine` |
 

@@ -6,9 +6,9 @@ from datetime import UTC, datetime
 import pytest
 
 from app.config import settings
+from app.investigation import notify_new_incident
 from app.rag.retriever import RunbookRetriever
 from app.services.notifier import DiscordNotifier, NotifyError, build_payload, suggest_runbooks
-from app.worker import notify_new_incident
 
 WEBHOOK = "https://discord.com/api/webhooks/123/secret-token"
 
@@ -132,7 +132,7 @@ def test_notify_connection_error_becomes_notify_error():
         notifier.notify(make_incident())
 
 
-# ---------- worker：每個事件只推播一次 ----------
+# ---------- 調查流程：每個事件只推播一次 ----------
 
 
 class FakeResult:
@@ -171,7 +171,7 @@ def test_incident_is_notified_only_once():
     notifier = FakeNotifier()
 
     notify_new_incident(incident, db, notifier)
-    notify_new_incident(incident, db, notifier)  # 例如兩個 worker 拿到同一個事件
+    notify_new_incident(incident, db, notifier)  # 例如同一個事件被重複偵測
 
     assert notifier.sent == ["inc123"]
     assert db["incidents"].docs["inc123"]["notified_at"] is not None

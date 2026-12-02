@@ -1,28 +1,10 @@
-# 一個指令啟動五個服務：docker compose up --build
+# 一個指令啟動四個服務：docker compose up --build
 #
 #   frontend (Nginx) → api (FastAPI) → mongo（資料集、事件、報告）
-#                                     → redis（調查任務佇列、報告快取）
-#                      worker ← redis 佇列：取出任務 → agent 呼叫 LLM 調查 → 報告寫回 mongo
-#                        └─ agent 可搜尋 runbook 知識庫（RAG，打包在 image 裡，不需要另外的服務）
+#                                     → redis（報告快取：同一個事件不重複呼叫 LLM）
+#   偵測完，api 在背景（FastAPI BackgroundTasks）讓 agent 調查每個事件，報告寫回 mongo
 #
 # 帳號密碼與 API key 從同目錄的 .env 讀取（先 cp .env.example .env）
-
-# api 與 worker 共用的設定（YAML anchor：寫一次，兩個服務都用）
-x-app-env: &app-env
-  # 主機名稱 "mongo"、"redis" 就是下面的服務名稱，由 compose 內建 DNS 解析
-  MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
-  MONGO_DB: ${MONGO_DB:-aiops}
-  REDIS_URL: redis://redis:6379/0
-  # 沒填 API key 時 LLM_PROVIDER=auto 會自動改用 mock LLM，不花錢也能看到完整流程
-  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-  LLM_PROVIDER: ${LLM_PROVIDER:-auto}
-  LLM_MODEL: ${LLM_MODEL:-claude-haiku-5-5}
-  # RAG：agent 調查時可以搜尋 data/knowledge/runbooks 的維運手冊；設 false 用來比較沒有知識庫時的報告
-  RAG_ENABLED: ${RAG_ENABLED:-true}
-  # Discord 推播：留空就不推播。網址等同密碼，只放在 .env（不進 Git）
-  DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
-  # 推播訊息裡「查看報告」連結的開頭，也就是瀏覽器打開前端的網址
-  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
 
 services:
   mongo:
@@ -50,10 +32,24 @@ services:
 
   api:
     build:
-      context: . # repo 根目錄：image 裡要打包 data/simulated
+      context: . # repo 根目錄：image 裡要打包 data/simulated 與 data/knowledge
       dockerfile: api/Dockerfile
     image: aiops-api:local
-    environment: *app-env
+    environment:
+      # 主機名稱 "mongo"、"redis" 就是下面的服務名稱，由 compose 內建 DNS 解析
+      MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
+      MONGO_DB: ${MONGO_DB:-aiops}
+      REDIS_URL: redis://redis:6379/0
+      # 沒填 API key 時 LLM_PROVIDER=auto 會自動改用 mock LLM，不花錢也能看到完整流程
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-auto}
+      LLM_MODEL: ${LLM_MODEL:-claude-haiku-5-5}
+      # RAG：agent 調查時可以搜尋 data/knowledge/runbooks 的維運手冊；設 false 用來比較沒有知識庫時的報告
+      RAG_ENABLED: ${RAG_ENABLED:-true}
+      # Discord 推播：留空就不推播。網址等同密碼，只放在 .env（不進 Git）
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      # 推播訊息裡「查看報告」連結的開頭，也就是瀏覽器打開前端的網址
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
     depends_on:
       # 等資料庫真的可以連線（healthcheck 通過）才啟動
       mongo:
@@ -67,23 +63,7 @@ services:
       retries: 5
     ports:
       - "8000:8000" # 直接開 http://localhost:8000/docs 看 Swagger
-
-  worker:
-    # 和 api 用同一個 image，只換啟動指令
-    # 也要寫 build：compose 會先建有 build 的 image、其他的去 Docker Hub 拉，
-    # 只寫 image 的話會嘗試下載不存在的 aiops-api:local。第二次建置會直接命中快取。
-    build:
-      context: .
-      dockerfile: api/Dockerfile
-    image: aiops-api:local
-    command: ["python", "-m", "app.worker"]
-    environment: *app-env
-    depends_on:
-      mongo:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    # SIGTERM 後最多等 60 秒讓手上的調查做完
+    # docker stop 後最多等 60 秒，讓背景還沒做完的調查有機會做完
     stop_grace_period: 60s
 
   frontend:
