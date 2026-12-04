@@ -1,0 +1,27 @@
+# traffic：模擬使用者，每秒約 5 個請求打 demo-app。
+# 沒有流量就沒有錯誤率可言（0 個請求的錯誤率是 0/0），Prometheus 也看不出壞版本
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traffic
+  namespace: aiops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: traffic
+  template:
+    metadata:
+      labels:
+        app: traffic
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.23.0
+          command:
+            - sh
+            - -c
+            - while true; do curl -s -o /dev/null http://demo-app:8000/orders; sleep 0.2; done
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 32Mi }
