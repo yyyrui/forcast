@@ -59,7 +59,11 @@ class DeploymentHistory:
         return sorted(owned, key=_revision)
 
     def history(self) -> list[dict]:
-        """部署紀錄，格式和 data/simulated/deployments.json 一樣，再多一個 revision。"""
+        """部署紀錄，格式和 data/simulated/deployments.json 一樣，再多一個 revision。
+
+        timestamp 是 ReplicaSet 建立的時間。回滾時 K8s 沿用舊的 ReplicaSet（revision 改成最新），
+        時間不會更新，所以回滾那一筆的時間是「那個版本第一次部署」的時間；回滾時間寫在 description。
+        """
         records = []
         for rs in self._replica_sets():
             container = rs.spec.template.spec.containers[0]

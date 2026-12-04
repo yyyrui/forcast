@@ -1,7 +1,9 @@
 """agent 可以呼叫的工具。
 
-目前資料來源是 data/simulated/ 底下的模擬監控資料；換成真實環境時，
-只要把這裡的函式改成查 Prometheus、Loki、CI/CD 紀錄等，agent 其他部分不用改。
+資料來源：
+- 指標、log：data/simulated/ 底下的模擬監控資料
+- 部署紀錄：和規則式部署關聯同一個來源。在 K8s 裡讀 demo-app 的真實版本歷史，docker compose 時讀模擬資料
+換成真實環境時，只要把這裡的函式改成查 Prometheus、Loki 等，agent 其他部分不用改。
 
 設計重點：工具回傳的內容會整段送進 LLM，每個 token 都要錢，所以
 - 指標：降採樣成最多 36 段，附上「前一天同時段」當比較基準
@@ -14,6 +16,7 @@ RAG：search_runbooks 讓 agent 搜尋團隊的維運手冊（runbook）。知�
 """
 
 import json
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,7 +25,7 @@ import pandas as pd
 
 from app.config import settings
 from app.rag.retriever import RunbookRetriever
-from app.services.deployments import load_deployments
+from app.services.deployments import get_deployments, load_deployments
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 MAX_WINDOW = pd.Timedelta(hours=48)
@@ -41,9 +44,9 @@ class ToolError(ValueError):
 
 
 class MonitoringData:
-    """模擬的監控系統：指標、log、部署紀錄。"""
+    """監控系統：指標、log（模擬資料）與部署紀錄。"""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, deployment_source: Callable[[], list[dict]] | None = None) -> None:
         base = data_dir / "simulated"
         self.metrics: dict[str, pd.Series] = {}
         for path in sorted((base / "metrics").glob("*.csv")):
@@ -57,8 +60,15 @@ class MonitoringData:
         else:
             self.logs = pd.DataFrame(columns=["timestamp", "level", "service", "message"])
 
-        # 和規則式部署關聯用同一個讀取函式：之後改讀 K8s 版本歷史時只改一個地方
-        self.deployments = load_deployments(base / "deployments.json")
+        self._simulated_deployments = load_deployments(base / "deployments.json")
+        # deployment_source：每次查詢都重新讀（K8s 上剛部署的版本才看得到）；沒給就用模擬資料
+        self._deployment_source = deployment_source
+
+    @property
+    def deployments(self) -> list[dict]:
+        if self._deployment_source is None:
+            return self._simulated_deployments
+        return self._deployment_source()
 
     def metric_names(self) -> list[str]:
         return list(self.metrics)
@@ -73,7 +83,8 @@ class MonitoringData:
 
 @lru_cache
 def get_monitoring_data() -> MonitoringData:
-    return MonitoringData(settings.data_dir)
+    # get_deployments：和規則式部署關聯同一個來源，agent 和規則看到的部署紀錄一定一致
+    return MonitoringData(settings.data_dir, get_deployments)
 
 
 def _parse_window(start: str, end: str) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -177,6 +188,9 @@ def search_logs(data: MonitoringData, start: str, end: str, min_level: str, keyw
 def list_deployments(data: MonitoringData, start: str, end: str) -> dict:
     t0, t1 = _parse_window(start, end)
     found = [d for d in data.deployments if t0 <= pd.Timestamp(d["timestamp"]) <= t1]
+    # 依時間排序，最後一筆就是最近的部署（和規則式部署關聯的判斷一致）。
+    # K8s 的紀錄是依 revision 排：回滾後舊的 ReplicaSet 會拿到最大的 revision，但時間還是當初建立的時間
+    found.sort(key=lambda d: pd.Timestamp(d["timestamp"]))
     return {"start": start, "end": end, "deployments": found}
 
 

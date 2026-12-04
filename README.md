@@ -38,7 +38,7 @@
 
 - 推 image 到 GHCR、ArgoCD：kind 跑在本機，直接把 image 載入叢集就好
 - 預測式警示（ETS）、conformal 門檻
-- agent 改查 Prometheus 與 K8s：目前 agent 的工具只讀模擬資料，所以 agent 報告只在上傳的模擬資料上有意義；即時事件靠規則式部署關聯與 runbook 建議
+- agent 改查 Prometheus 指標與真實 log：agent 的指標、log 工具只讀模擬資料，**只有部署紀錄**在 K8s 上改讀 demo-app 的真實版本歷史（見設計決策「agent 的折衷」）。所以即時事件的 agent 報告只能說「事件前剛部署了某版本，時間吻合」，信心 low
 - RAG 擴充（向量資料庫、事件記憶）、Helm、Istio、公有雲
 
 ---
@@ -366,6 +366,7 @@ pytest --cov=app                          # 測試與覆蓋率
 
 - **為什麼偵測不交給 LLM**：見上面「設計原則」。統計方法結果可重現、可以用已知異常評估；LLM 每次回答可能不同，也說不出門檻在哪。
 - **為什麼部署關聯用規則，不交給 agent**：「事件前 15 分鐘內有部署」結果可重現、說得出依據，也不花 LLM 費用。限制是它只代表時間吻合，不代表因果：部署剛好和流量活動同時發生，規則一樣會標上，所以前端寫明「只代表時間吻合」，判斷因果交給人或 agent 報告。
+- **agent 的折衷：只有部署紀錄讀 K8s**：`list_deployments` 和規則式部署關聯用同一個來源（`get_deployments()`），在 K8s 裡讀 demo-app 的 ReplicaSet 歷史，docker compose 時讀模擬資料；兩邊看到的部署一定一致。指標與 log 工具還是只有模擬資料，所以即時事件的第一則訊息會告訴 LLM「get_metrics、search_logs 查不到這個時段，list_deployments 是真的」，免得它把「查不到」當成證據。實測時踩到一個坑：回滾後 K8s 沿用舊的 ReplicaSet、把它的 revision 改成最新，但建立時間不變，依 revision 排序時回滾那筆排在最後，agent 誤把 v1.0 當成最近的部署；改成依時間排序，和規則式關聯的判斷一致。
 - **為什麼 agent 自己寫迴圈，不用 LangChain**：只有 3 個工具，官方 SDK 的 tool use 就夠用。迴圈約 60 行，每一步都看得到，出問題時好查。
 - **為什麼 RAG 用 BM25，不用向量資料庫**：runbook 只有十幾份，查詢多半是錯誤訊息這種精確字詞，關鍵字檢索就夠準，也不需要另外的服務或 embedding API key；知識庫打包進 image，改 runbook 和改程式碼一樣要過 CI。
 - **為什麼用 BackgroundTasks，不用 worker + Redis 佇列**：原本的版本有獨立的 worker 從 Redis 佇列取任務，後來簡化掉了。這個作品一次只有一個使用者、幾個事件，BackgroundTasks 就夠用，少一個服務、少一套佇列程式。代價是 API 重新啟動時，做到一半的調查會中斷，所以 API 啟動時會把停在「等待中／調查中」的事件標成失敗，使用者按「重新調查」即可。事件量變大、或要開多個 API 副本時，再拆回 worker + 佇列。
@@ -400,4 +401,4 @@ pytest --cov=app                          # 測試與覆蓋率
 見上面「範圍」的「刻意不做」。另外：
 
 - prompt caching 降低多回合調查的輸入 token 費用
-- 部署紀錄改接 GitHub Actions 或 K8s 的真實紀錄（目前是模擬資料）
+- agent 的 get_metrics 改查 Prometheus、search_logs 接 Loki，即時事件的報告才有指標與 log 可以佐證

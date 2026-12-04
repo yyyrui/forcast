@@ -61,6 +61,13 @@ def build_incident_message(incident: dict, data: MonitoringData) -> str:
         if time_range
         else "目前沒有可查詢的監控資料。"
     )
+    if incident["metric"] not in data.metric_names():
+        # 即時事件（Prometheus）：指標與 log 工具只有模擬資料，先講清楚，免得 LLM 把「查不到」當成證據
+        available += (
+            "\n\n注意：這個事件來自即時監控（Prometheus），get_metrics 與 search_logs 只有上面範圍的模擬資料，"
+            "查不到這個事件的時段；list_deployments 是 K8s 上的真實部署紀錄。"
+            "請以部署紀錄和事件本身的數據為主要依據，並在報告裡說明證據有限。"
+        )
     return (
         "偵測到以下異常事件，請調查原因：\n\n"
         f"```json\n{json.dumps(detail, ensure_ascii=False, indent=2)}\n```\n\n"
