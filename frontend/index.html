@@ -47,6 +47,7 @@
       background: var(--primary); color: #fff; font-size: 0.95rem;
     }
     button:disabled { background: #9ca3af; cursor: not-allowed; }
+    button.danger { background: var(--danger); }
     button.secondary { background: transparent; color: var(--primary); border: 1px solid var(--primary); padding: 4px 10px; }
     .hint { color: var(--muted); font-size: 0.9rem; }
     .status { min-height: 1.4em; margin-top: 10px; font-size: 0.9rem; }
@@ -98,7 +99,14 @@
         <label for="threshold">門檻（robust z-score）</label>
         <input type="number" id="threshold" min="2" max="20" step="0.5" value="4" />
         <button id="detect-btn" disabled>開始偵測</button>
+        <span class="divider">或</span>
+        <select id="live-metric">
+          <option value="demo_app_error_rate">demo-app 錯誤率</option>
+          <option value="demo_app_latency_p95_ms">demo-app p95 延遲</option>
+        </select>
+        <button id="live-btn">偵測即時指標（Prometheus）</button>
       </div>
+      <p class="hint">即時指標是 Prometheus 最近 3 小時的資料，只有部署在 K8s 時才有；K8s 的 CronJob 也會每 5 分鐘自動偵測一次。</p>
       <div id="detect-status" class="status"></div>
       <div class="chart-wrap"><canvas id="chart"></canvas></div>
     </section>
