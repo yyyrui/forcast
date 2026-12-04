@@ -1,0 +1,42 @@
+# API 連 K8s API 用的身分與權限（RBAC），最小權限原則：
+#   - 只在 aiops 這個 namespace 裡（Role，不是 ClusterRole）
+#   - ReplicaSet：只能讀（部署紀錄）
+#   - Deployment：只能讀和修改 demo-app 這一個（回滾）；不能刪除、不能動其他 Deployment
+# 就算 API 被攻破，能做的事也只有「回滾 demo-app」。
+#
+# 驗證：kubectl auth can-i patch deployment/demo-app -n aiops --as=system:serviceaccount:aiops:aiops-api  → yes
+#       kubectl auth can-i patch deployment/api      -n aiops --as=system:serviceaccount:aiops:aiops-api  → no
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aiops-api
+  namespace: aiops
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aiops-api
+  namespace: aiops
+rules:
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["demo-app"] # 只限這一個 Deployment
+    verbs: ["get", "patch"]
+---
+# RoleBinding：把上面的權限（Role）綁到 API 的身分（ServiceAccount）
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aiops-api
+  namespace: aiops
+subjects:
+  - kind: ServiceAccount
+    name: aiops-api
+    namespace: aiops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aiops-api

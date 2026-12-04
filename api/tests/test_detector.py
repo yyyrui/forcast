@@ -75,3 +75,34 @@ def test_higher_threshold_is_stricter(threshold):
     loose = detector.detect(df, threshold=3.0).points["is_anomaly"].sum()
     current = detector.detect(df, threshold=threshold).points["is_anomaly"].sum()
     assert current <= loose
+
+
+# ---------- 即時資料（Prometheus）：只有幾小時、沒有每日週期 ----------
+
+
+def make_error_rate(bad_from: int | None = 300, seed: int = 0) -> pd.DataFrame:
+    """每 30 秒一點、3 小時的錯誤率：平常幾乎是 0；bad_from 之後部署壞版本，一直維持在 30% 左右。"""
+    rng = np.random.default_rng(seed)
+    n = 360
+    values = np.zeros(n)
+    values[rng.random(n) < 0.05] = 0.004  # 偶爾一兩個錯誤
+    if bad_from is not None:
+        values[bad_from:] = 0.3 + rng.normal(0, 0.03, n - bad_from)
+    ts = pd.date_range("2026-12-04 00:00", periods=n, freq="30s")
+    return pd.DataFrame({"timestamp": ts, "value": values})
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_live_detects_sustained_error_rate_once(seed):
+    result = detector.detect(make_error_rate(seed=seed), live=True, min_scale=0.01)
+    # 壞版本之後錯誤率一直很高：只算一個事件，開始時間就是部署的時間點
+    assert len(result.incidents) == 1
+    incident = result.incidents[0]
+    assert incident.start == pd.Timestamp("2026-12-04 02:30")
+    assert incident.direction == "spike"
+
+
+def test_live_quiet_series_has_no_incidents():
+    # 錯誤率一直接近 0：MAD 是 0，靠 min_scale 才不會把 0.4% 的零星錯誤當成異常
+    result = detector.detect(make_error_rate(bad_from=None), live=True, min_scale=0.01)
+    assert result.incidents == []

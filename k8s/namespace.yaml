@@ -1,0 +1,6 @@
+# namespace：把這個專案的資源放在同一個「資料夾」，和叢集裡其他東西分開。
+# 整個專案要刪掉時：kubectl delete namespace aiops
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aiops

@@ -28,6 +28,13 @@ class DetectionRequest(BaseModel):
     threshold: float = Field(default=4.0, ge=2.0, le=20.0, description="robust z-score 門檻，越大越嚴格")
 
 
+class PrometheusDetectionRequest(BaseModel):
+    metric: Literal["demo_app_error_rate", "demo_app_latency_p95_ms"] = Field(
+        default="demo_app_error_rate", description="要偵測的即時指標（定義在 services/prometheus.py）"
+    )
+    threshold: float = Field(default=4.0, ge=2.0, le=20.0, description="robust z-score 門檻，越大越嚴格")
+
+
 class SeriesPoint(BaseModel):
     timestamp: datetime
     value: float
@@ -74,6 +81,7 @@ class RelatedDeployment(BaseModel):
     author: str | None = None
     description: str = ""
     minutes_after_deploy: float = Field(description="部署後幾分鐘開始異常")
+    revision: int | None = Field(default=None, description="K8s 的 revision；只有讀 K8s 部署紀錄時才有，回滾用")
 
 
 class IncidentSummary(BaseModel):
@@ -94,9 +102,17 @@ class IncidentSummary(BaseModel):
     related_deployment: RelatedDeployment | None = None
 
 
+class Rollback(BaseModel):
+    from_revision: int
+    to_revision: int
+    note: str
+    at: datetime
+
+
 class IncidentOut(IncidentSummary):
     report: Report | None = None
     error: str | None = None
+    rollback: Rollback | None = Field(default=None, description="按過「回滾」才有")
 
 
 class DetectionOut(BaseModel):

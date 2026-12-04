@@ -32,6 +32,11 @@ class Settings:
     discord_webhook_url: str
     # 推播訊息裡「查看報告」連結的網址開頭（使用者瀏覽器打開前端的網址）
     public_base_url: str
+    # Prometheus 的網址：有設定才能用 POST /detections/prometheus 偵測即時指標（K8s 才有）
+    prometheus_url: str
+    # K8s：要讀部署紀錄、可以回滾的 Deployment（demo-app）。空字串 = 不在 K8s 裡，改用模擬的部署紀錄
+    k8s_target_deployment: str
+    k8s_namespace: str
 
     @property
     def runbook_dir(self) -> Path:
@@ -62,6 +67,9 @@ def load_settings() -> Settings:
         rag_enabled=os.getenv("RAG_ENABLED", "true").strip().lower() in ("1", "true", "yes"),
         discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
         public_base_url=os.getenv("PUBLIC_BASE_URL", "http://localhost:8080"),
+        prometheus_url=os.getenv("PROMETHEUS_URL", "").strip(),
+        k8s_target_deployment=os.getenv("K8S_TARGET_DEPLOYMENT", "").strip(),
+        k8s_namespace=os.getenv("K8S_NAMESPACE", "aiops"),
     )
 
 

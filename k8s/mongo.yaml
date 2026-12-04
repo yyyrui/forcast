@@ -1,0 +1,77 @@
+# MongoDB：資料集、事件、報告的正本，所以要用 PVC 把資料存在 Pod 外面
+#
+# PVC（PersistentVolumeClaim）：「我要 1Gi 的硬碟」。kind 內建的 local-path 會在節點上配一塊。
+# Pod 刪掉重建（例如更新、當掉），資料還在；整個叢集刪掉才會不見。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongo-data
+  namespace: aiops
+spec:
+  accessModes: [ReadWriteOnce] # 同一時間只能掛在一個節點上
+  resources:
+    requests:
+      storage: 1Gi
+---
+# 用 Deployment 而不是 StatefulSet：只有 1 個副本，不需要固定的 Pod 名稱與各自的硬碟。
+# 要做 MongoDB 複本集（多副本）時才需要 StatefulSet
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongo
+  namespace: aiops
+spec:
+  replicas: 1
+  # Recreate：先停舊的再開新的。預設的 RollingUpdate 會先開新 Pod，
+  # 但硬碟還掛在舊 Pod 上（ReadWriteOnce），新 Pod 會卡住
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mongo
+  template:
+    metadata:
+      labels:
+        app: mongo
+    spec:
+      containers:
+        - name: mongo
+          image: mongo:7
+          ports:
+            - containerPort: 27017
+          env:
+            # 第一次啟動時用這組帳密建立 root 帳號；值從 Secret 讀，不寫在這裡
+            - name: MONGO_INITDB_ROOT_USERNAME
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: MONGO_USER }
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: MONGO_PASSWORD }
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+          readinessProbe:
+            exec:
+              command: ["mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mongo-data
+---
+# Service：給 Pod 一個固定的名稱。Pod 重建後 IP 會變，但 "mongo" 這個名稱不變
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo
+  namespace: aiops
+spec:
+  selector:
+    app: mongo # 流量送給有這個 label 的 Pod
+  ports:
+    - port: 27017

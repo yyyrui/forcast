@@ -1,0 +1,59 @@
+# demo-app：被監控的示範服務（見 api/app/demo_app.py）
+#
+# 部署壞版本（示範用）：
+#   kubectl -n aiops annotate deployment/demo-app kubernetes.io/change-cause="v1.1 新的訂單查詢" --overwrite
+#   kubectl -n aiops set env deployment/demo-app APP_VERSION=v1.1 FAULT_RATE=0.3
+# set env 改到 Pod 範本 → K8s 建一個新的 ReplicaSet（新 revision）。
+# API 讀這些 ReplicaSet 當部署紀錄，回滾時也是把 Pod 範本換回上一個 ReplicaSet 的。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: aiops
+  annotations:
+    # change-cause：這次部署的說明，K8s 會複製到這一版的 ReplicaSet，AIOps 顯示部署紀錄時會用到
+    kubernetes.io/change-cause: v1.0 初始版本
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10 # 保留最近 10 版的 ReplicaSet，才回滾得回去
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+    spec:
+      containers:
+        - name: demo-app
+          image: aiops-api:local # 和 API 同一個 image，只換啟動指令
+          imagePullPolicy: Never
+          command: ["uvicorn", "app.demo_app:app", "--host", "0.0.0.0", "--port", "8000"]
+          env:
+            - name: APP_VERSION
+              value: v1.0
+            - name: FAULT_RATE
+              value: "0"
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-app
+  namespace: aiops
+spec:
+  selector:
+    app: demo-app
+  ports:
+    - port: 8000

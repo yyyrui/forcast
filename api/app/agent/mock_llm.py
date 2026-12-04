@@ -111,11 +111,20 @@ def _tool_results(messages: list[dict]) -> dict[str, list[dict]]:
 
 
 def _runbook_query(incident: dict, results: dict[str, list[dict]]) -> str:
-    """搜尋關鍵字：指標名稱 + 方向 + 最常見的兩種警告/錯誤 log（數字拿掉，每次都不同，對搜尋沒幫助）。"""
+    """搜尋關鍵字：指標名稱 + 方向 + 最常見的兩種警告/錯誤 log（數字拿掉，每次都不同，對搜尋沒幫助）。
+
+    沒有 log 可用、但事件前有部署時（即時事件：log 工具只有模擬資料），改用「部署後 回滾」當關鍵字。
+    """
     direction = "升高" if incident["direction"].startswith("spike") else "下降"
     patterns = (results.get("search_logs") or [{}])[0].get("patterns", [])
     examples = [re.sub(r"\d+", "", p["example"]) for p in patterns[:2]]
+    if not examples and _deployments(results):
+        examples = ["部署後 異常 回滾"]
     return " ".join([incident["metric"], direction, *examples])
+
+
+def _deployments(results: dict[str, list[dict]]) -> list[dict]:
+    return (results.get("list_deployments") or [{}])[0].get("deployments", [])
 
 
 def _write_report(incident: dict, results: dict[str, list[dict]], with_references: bool) -> dict:
@@ -140,7 +149,7 @@ def _write_report(incident: dict, results: dict[str, list[dict]], with_reference
         evidence.append(f"{p['first_seen']}~{p['last_seen']} {p['level']} log 出現 {p['count']} 次：{p['example']}")
 
     # 規則 3：事件前的部署
-    deployments = (results.get("list_deployments") or [{}])[0].get("deployments", [])
+    deployments = _deployments(results)
     suspect = deployments[-1] if deployments else None
     if suspect:
         evidence.append(
@@ -155,6 +164,14 @@ def _write_report(incident: dict, results: dict[str, list[dict]], with_reference
         )
         confidence = "medium"
         recommendations.append(f"確認 {suspect['version']} 的變更內容，考慮回滾到前一版")
+    elif suspect and not top_logs:
+        # 即時事件常見的情況：只有部署紀錄，沒有 log 可以佐證 → 只說時間吻合，信心 low
+        cause = (
+            f"事件前 {suspect['timestamp']} 部署了 {suspect['service']} {suspect['version']}，時間上吻合，"
+            "但沒有 log 或其他指標可以佐證，只能列為懷疑對象。"
+        )
+        confidence = "low"
+        recommendations.append(f"確認 {suspect['version']} 的變更內容；如果錯誤持續，考慮回滾到前一版")
     elif top_logs:
         cause = f"同時段的 log 顯示：{top_logs[0]['example']}，可能與此有關。"
         confidence = "low"

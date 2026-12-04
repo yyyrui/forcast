@@ -1,0 +1,68 @@
+# Prometheus：每 15 秒到 demo-app 的 /metrics 抓一次指標，存成時間序列。
+# API 偵測時用 PromQL 查錯誤率、回應時間（見 api/app/services/prometheus.py）
+#
+# 看 Prometheus 的網頁：kubectl -n aiops port-forward svc/prometheus 9090 → http://localhost:9090
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: aiops
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+    scrape_configs:
+      - job_name: demo-app
+        # 直接寫 Service 名稱：demo-app 只有 1 個副本，夠用。
+        # 多副本時要改用 kubernetes_sd_configs 逐一抓每個 Pod（還要給 Prometheus 讀取 Pod 的權限）
+        static_configs:
+          - targets: ["demo-app:8000"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: aiops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.16.0
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            # 只留 2 天：偵測只會查最近幾小時。資料放 emptyDir，Pod 重建就清空（示範用，不需要 PVC）
+            - --storage.tsdb.retention.time=2d
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+          readinessProbe:
+            httpGet: { path: /-/ready, port: 9090 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: aiops
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - port: 9090

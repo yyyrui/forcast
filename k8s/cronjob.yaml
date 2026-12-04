@@ -1,0 +1,38 @@
+# CronJob：每 5 分鐘叫 API 從 Prometheus 查 demo-app 的指標並偵測一次。
+# 偵測到新事件 → 背景調查 → Discord 推播，全部自動；同一個事件不會重複通知（API 會合併時間重疊的事件）。
+#
+# 為什麼用 CronJob，不在 API 裡寫排程：排程交給 K8s，API 不用管「什麼時候該跑」；
+# 跑過的紀錄、成功或失敗都看得到：kubectl -n aiops get jobs
+# 手動跑一次：kubectl -n aiops create job --from=cronjob/detect detect-now
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: detect
+  namespace: aiops
+spec:
+  schedule: "*/5 * * * *" # 每 5 分鐘（UTC）
+  concurrencyPolicy: Forbid # 上一次還沒跑完就跳過這次，不要疊在一起
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1 # 失敗最多重試 1 次；下一輪 5 分鐘後還會再跑
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: detect
+              image: curlimages/curl:8.23.0
+              # --fail：API 回 4xx / 5xx 時 curl 結束碼不是 0，Job 才會顯示失敗
+              command:
+                - sh
+                - -c
+                - |
+                  for metric in demo_app_error_rate demo_app_latency_p95_ms; do
+                    curl -sS --fail --max-time 60 -X POST http://api:8000/detections/prometheus \
+                      -H 'Content-Type: application/json' -d "{\"metric\": \"$metric\"}" -o /dev/null \
+                      -w "$metric: HTTP %{http_code}\n" || exit 1
+                  done
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 32Mi }

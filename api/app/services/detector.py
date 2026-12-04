@@ -30,6 +30,8 @@ STL_SEASONAL = 31
 MIN_INCIDENT_POINTS = 2  # 事件至少要有 2 個異常點（5 分鐘資料 = 10 分鐘），過濾單點雜訊
 MERGE_GAP_POINTS = 3  # 兩個異常點之間隔不超過 3 個間隔，就算同一個事件
 MAX_INCIDENTS = 10  # 每次偵測最多回報幾個事件：每個事件都會觸發 agent（要花 LLM 費用）
+# 即時資料（Prometheus）：用「過去 20 個點」的中位數當正常值，30 秒一點 = 過去 10 分鐘
+LIVE_WINDOW = 20
 
 
 @dataclass
@@ -91,11 +93,31 @@ def _fit_expected(y: pd.Series, period: int | None) -> pd.Series:
     return fit.trend + fit.seasonal
 
 
-def _robust_score(resid: pd.Series) -> pd.Series:
+def _trailing_score(y: pd.Series, min_scale: float) -> tuple[pd.Series, pd.Series]:
+    """即時資料：正常值與正常的波動幅度，都只看「過去」LIVE_WINDOW 個點。
+
+    - 正常值 = 過去 10 分鐘的中位數。不用前後各取一段（centered）：部署壞版本後錯誤率會
+      「一直」維持在高點，前後各取一段時高點佔一半以上，中位數跟著變高，整段都偵測不到
+    - 波動幅度 = 過去 10 分鐘的 MAD。不用整條序列的 MAD：錯誤率平常一直是 0，整條算出來的
+      MAD 很小，壞版本期間 30% ± 3% 的正常抖動也會被放大成異常
+    - min_scale：MAD 的下限。錯誤率是 0 的時候 MAD 也是 0，沒有下限會除以 0
+    最前面還沒有足夠歷史的點，分數當成 0（不判斷）。
+    """
+    past = y.shift(1).rolling(window=LIVE_WINDOW, min_periods=LIVE_WINDOW // 2)
+    expected = past.median()
+    mad = (y.shift(1) - expected).abs().rolling(window=LIVE_WINDOW, min_periods=LIVE_WINDOW // 2).median()
+    scale = (1.4826 * mad).clip(lower=min_scale) if min_scale > 0 else 1.4826 * mad
+    score = ((y - expected) / scale.replace(0, np.nan)).fillna(0.0)
+    return expected.fillna(y), score
+
+
+def _robust_score(resid: pd.Series, min_scale: float = 0.0) -> pd.Series:
     """robust z-score：用中位數與 MAD（中位數絕對離差）取代平均與標準差，
-    不會被異常值本身拉偏。1.4826 讓常態分布下 MAD 換算成標準差。"""
+    不會被異常值本身拉偏。1.4826 讓常態分布下 MAD 換算成標準差。
+
+    min_scale：分母的下限。錯誤率平常一直是 0，MAD 也是 0，沒有下限會除以 0。"""
     center = float(np.median(resid))
-    scale = 1.4826 * float(np.median(np.abs(resid - center)))
+    scale = max(1.4826 * float(np.median(np.abs(resid - center))), min_scale)
     if scale == 0:
         scale = float(resid.std()) or 1.0
     return (resid - center) / scale
@@ -108,6 +130,8 @@ def detect(
     *,
     seasonal: bool = True,
     two_pass: bool = True,
+    live: bool = False,
+    min_scale: float = 0.0,
 ) -> DetectionResult:
     """偵測異常。
 
@@ -117,6 +141,8 @@ def detect(
         seasonal: False = 不估季節性，一律用滾動中位數（等於資料少於 4 個週期時的備用方法）
         two_pass: False = 只做一輪，不挖掉異常點重估
     seasonal 與 two_pass 是給 scripts/evaluate.py 比較方法用的，API 一律用預設值。
+        live: True = 即時資料（Prometheus）：只有幾小時、沒有每日週期，正常值改用過去一段時間的中位數
+        min_scale: robust z-score 分母的下限，見 _robust_score
     """
     step = _infer_step(history["timestamp"])
     # origin="start"：以第一筆的時間為基準切格子，NAB 那種 00:04、00:09 的時間不會被挪動
@@ -128,9 +154,12 @@ def detect(
         .interpolate(method="linear")
     )
 
-    period = _season_period(step, len(y)) if seasonal else None
-    expected = _fit_expected(y, period)
-    score = _robust_score(y - expected)
+    period = _season_period(step, len(y)) if seasonal and not live else None
+    if live:
+        expected, score = _trailing_score(y, min_scale)
+    else:
+        expected = _fit_expected(y, period)
+        score = _robust_score(y - expected, min_scale)
 
     # 第二輪：把第一輪找到的異常點挖掉（用前後內插補上）再估一次「正常值」。
     # 實測只做一輪時，10-06 06:00 的 900ms 尖峰會滲進季節性，讓每一天 06:00 的正常值都被墊高。
@@ -138,7 +167,7 @@ def detect(
     if two_pass and period is not None and first_pass.any():
         cleaned = y.mask(first_pass).interpolate(method="linear").bfill().ffill()
         expected = _fit_expected(cleaned, period)
-        score = _robust_score(y - expected)
+        score = _robust_score(y - expected, min_scale)
 
     points = pd.DataFrame(
         {

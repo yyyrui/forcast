@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.agent.mock_llm import MockAnthropic
+from app.agent.prompts import build_incident_message
 from app.agent.runner import MAX_TURNS, InvestigationError, investigate
 from app.agent.tools import MonitoringData, ToolError, execute_tool, search_logs, tool_definitions
 from app.config import settings
@@ -123,6 +124,72 @@ def test_mock_investigation_with_rag_cites_runbook(data, incident, retriever):
         "title": retriever.titles["rb-conn-pool-exhaustion"],
     }
     assert any("rb-conn-pool-exhaustion" in r for r in report["recommendations"])
+
+
+LIVE_DEPLOYMENTS = [
+    {"timestamp": "2026-12-04 12:00:00", "service": "demo-app", "version": "v1.0", "revision": 1,
+     "commit": None, "author": None, "description": "v1.0 初始版本"},
+    {"timestamp": "2026-12-04 13:41:41", "service": "demo-app", "version": "v1.1", "revision": 3,
+     "commit": None, "author": None, "description": "v1.1 新的訂單流程"},
+]  # fmt: skip
+
+
+@pytest.fixture
+def live_incident() -> dict:
+    """即時事件（Prometheus）：時段落在模擬資料範圍外，只有部署紀錄是真的。"""
+    return {
+        "metric": "demo_app_error_rate",
+        "direction": "spike",
+        "start": datetime(2026, 12, 4, 13, 42, 2, tzinfo=UTC),
+        "end": datetime(2026, 12, 4, 13, 47, 2, tzinfo=UTC),
+        "peak_time": datetime(2026, 12, 4, 13, 45, tzinfo=UTC),
+        "peak_value": 0.337,
+        "expected": 0.0,
+        "score": 33.7,
+        "points": 10,
+    }
+
+
+def test_deployments_come_from_source_on_every_call():
+    calls = []
+
+    def source():
+        calls.append(1)
+        return LIVE_DEPLOYMENTS[: len(calls)]  # 每次多一筆：模擬中間有人部署
+
+    live = MonitoringData(settings.data_dir, source)
+    window = {"start": "2026-12-04 11:00:00", "end": "2026-12-04 14:00:00"}
+    assert len(json.loads(execute_tool(live, "list_deployments", window))["deployments"]) == 1
+    # 不快取：剛部署的版本下一次查就看得到
+    assert len(json.loads(execute_tool(live, "list_deployments", window))["deployments"]) == 2
+
+
+def test_deployments_sorted_by_time_after_rollback(live_incident):
+    # 回滾後：v1.0 的 ReplicaSet 變成 revision 4，排在最後，但時間是 12:00（當初建立的時間）
+    rolled_back = {**LIVE_DEPLOYMENTS[0], "revision": 4, "description": "AIOps 回滾：revision 3 → 1"}
+    live = MonitoringData(settings.data_dir, lambda: [LIVE_DEPLOYMENTS[1], rolled_back])
+    report = investigate(live_incident, MockAnthropic(), "mock", live)
+    assert "v1.1" in report["probable_cause"]  # 事件前最近的部署是 v1.1，不是回滾那筆
+
+
+def test_mock_live_incident_points_to_k8s_deployment(live_incident, retriever):
+    live = MonitoringData(settings.data_dir, lambda: LIVE_DEPLOYMENTS)
+    report = investigate(live_incident, MockAnthropic(), "mock", live, retriever)
+
+    assert "v1.1" in report["probable_cause"]
+    assert report["confidence"] == "low"  # 只有時間吻合，沒有 log 佐證
+    assert any("13:41:41" in e and "v1.1" in e for e in report["evidence"])
+    assert any("回滾" in r for r in report["recommendations"])
+    # 沒有 log 可用時改用部署當關鍵字，不會推薦到不相干的 runbook
+    assert report["references"][0]["doc_id"] == "rb-deploy-regression"
+
+
+def test_live_incident_message_warns_metric_tools_are_simulated(live_incident, data):
+    assert "即時監控" in build_incident_message(live_incident, data)
+
+
+def test_simulated_incident_message_has_no_live_note(incident, data):
+    assert "即時監控" not in build_incident_message(incident, data)
 
 
 # ---------- 迴圈（劇本式假 client，檢查邊界情況）----------

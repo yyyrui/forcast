@@ -1,0 +1,22 @@
+# ConfigMap：不是秘密的設定。改了之後 kubectl apply，再 kubectl rollout restart deployment/api 生效
+#
+# 密碼、API key、webhook 網址不放這裡，放 Secret（aiops-secrets，由 .env 建立，不進 Git）
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aiops-config
+  namespace: aiops
+data:
+  MONGO_DB: aiops
+  # "redis" 是下面 Redis 的 Service 名稱，叢集內的 DNS 會解析成它的 IP
+  REDIS_URL: redis://redis:6379/0
+  # auto：Secret 裡有 ANTHROPIC_API_KEY 就呼叫 Claude，沒有就用 mock LLM
+  LLM_PROVIDER: auto
+  LLM_MODEL: claude-haiku-5-5
+  RAG_ENABLED: "true" # ConfigMap 的值一定是字串，true 要加引號
+  # Discord 通知裡「查看報告」的連結開頭：kind 把前端開在主機的 30080
+  PUBLIC_BASE_URL: http://localhost:30080
+  # 偵測即時指標時查詢的 Prometheus（見 k8s/prometheus.yaml）
+  PROMETHEUS_URL: http://prometheus:9090
+  # 部署紀錄讀這個 Deployment 的版本歷史，回滾也只回滾它
+  K8S_TARGET_DEPLOYMENT: demo-app

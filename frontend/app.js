@@ -99,18 +99,20 @@ $("upload-btn").addEventListener("click", async () => {
 });
 
 // ---------- 2. 偵測 ----------
-$("detect-btn").addEventListener("click", async () => {
+// 兩個資料來源共用：上傳的 CSV（/detections）、Prometheus 的即時指標（/detections/prometheus）
+async function runDetection(path, body) {
   const status = $("detect-status");
-  setStatus(status, "偵測中…（STL 分解大約需要幾秒）");
+  setStatus(status, "偵測中…");
   const t0 = performance.now();
   try {
-    const result = await request("/detections", {
+    const result = await request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dataset_id: currentDatasetId, threshold: Number($("threshold").value) }),
+      body: JSON.stringify({ ...body, threshold: Number($("threshold").value) }),
     });
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
     const n = result.incidents.length;
+    currentDatasetId = result.dataset_id; // 事件列表跟著切到這份資料
     setStatus(
       status,
       `${result.metric}：${result.points.length} 個點，找到 ${n} 個事件（${result.method}，門檻 ${result.threshold}，${sec} 秒）` +
@@ -123,7 +125,14 @@ $("detect-btn").addEventListener("click", async () => {
   } catch (err) {
     setStatus(status, "偵測失敗：" + err.message, "error");
   }
-});
+}
+
+$("detect-btn").addEventListener("click", () => runDetection("/detections", { dataset_id: currentDatasetId }));
+
+// 即時指標：只有部署在 K8s（有 Prometheus）時才能用；docker compose 會回 503 並顯示原因
+$("live-btn").addEventListener("click", () =>
+  runDetection("/detections/prometheus", { metric: $("live-metric").value }),
+);
 
 function drawChart(result) {
   const labels = result.points.map((p) => fmtUTC(p.timestamp));
@@ -194,7 +203,8 @@ async function loadIncidents() {
 // 規則找到的相關部署（事件前 15 分鐘內）：只代表時間吻合，不代表因果
 function deploymentText(d) {
   if (!d) return "—";
-  return `${d.service} ${d.version}（部署後 ${d.minutes_after_deploy} 分鐘）`;
+  const rev = d.revision ? ` revision ${d.revision}` : "";
+  return `${d.service} ${d.version}${rev}（部署後 ${d.minutes_after_deploy} 分鐘）`;
 }
 
 function renderIncidents(items) {
@@ -275,6 +285,7 @@ async function showReport(incidentId) {
       body.append(
         el("p", `相關部署（規則：事件前 15 分鐘內）：${deploymentText(d)}，${d.description}。只代表時間吻合，不代表因果。`, "meta"),
       );
+      body.append(rollbackSection(inc));
     }
 
     body.append(el("h3", "可能原因"));
@@ -317,6 +328,41 @@ async function showReport(incidentId) {
   }
   loadIncidents();
   section.scrollIntoView({ behavior: "smooth" });
+}
+
+// 一鍵回滾：只有 K8s 上的部署（有 revision）才能回滾；按下去先請人確認，系統不會自己回滾
+function rollbackSection(inc) {
+  const box = document.createElement("div");
+  const d = inc.related_deployment;
+  if (inc.rollback) {
+    box.append(el("p", `已回滾：${inc.rollback.note}`, "status ok"));
+    return box;
+  }
+  if (!d.revision) return box; // 模擬的部署紀錄，沒有東西可以回滾
+
+  const btn = el("button", `回滾 ${d.service} 到上一版`, "danger");
+  const status = el("span", "", "status");
+  btn.addEventListener("click", async () => {
+    const ok = confirm(
+      `確定要把 ${d.service} 從 ${d.version}（revision ${d.revision}）回滾到上一版嗎？
+
+` +
+        "部署關聯只代表時間吻合，不代表因果，請先看過報告與指標再決定。",
+    );
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+      const updated = await request(`/incidents/${inc.incident_id}/rollback`, { method: "POST" });
+      status.textContent = `已送出回滾：${updated.rollback.note}。約 1 分鐘後錯誤率應該會降回來。`;
+      status.className = "status ok";
+    } catch (err) {
+      status.textContent = "回滾失敗：" + err.message;
+      status.className = "status error";
+      btn.disabled = false;
+    }
+  });
+  box.append(btn, " ", status);
+  return box;
 }
 
 $("reinvestigate-btn").addEventListener("click", async () => {

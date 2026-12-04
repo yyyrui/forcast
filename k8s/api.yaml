@@ -1,0 +1,81 @@
+# API（FastAPI）：偵測、背景調查、查事件
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: aiops
+spec:
+  # 只開 1 個副本：調查在 API 行程裡的背景執行，啟動時會把「調查中」的事件標成失敗，
+  # 多副本時會誤標別的副本正在做的（見 README 設計決策）
+  replicas: 1
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      # 用 aiops-api 這個身分連 K8s API（讀部署紀錄、回滾 demo-app），權限見 k8s/rbac.yaml
+      serviceAccountName: aiops-api
+      # 收到停止訊號後最多等 60 秒，讓背景還沒做完的調查做完
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: api
+          # 本機建的 image，用 kind load docker-image 載入叢集；Never：不要去網路上找
+          image: aiops-api:local
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8000
+          # ConfigMap 裡的每個 key 都變成環境變數
+          envFrom:
+            - configMapRef:
+                name: aiops-config
+          env:
+            # downward API：把 Pod 自己所在的 namespace 傳進去，YAML 搬到別的 namespace 也不用改
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef: { fieldPath: metadata.namespace }
+            - name: MONGO_USER
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: MONGO_USER }
+            - name: MONGO_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: MONGO_PASSWORD }
+            # $(變數) 會代入上面已經定義的環境變數，密碼不用寫兩次
+            - name: MONGO_URI
+              value: mongodb://$(MONGO_USER):$(MONGO_PASSWORD)@mongo:27017/?authSource=admin
+            # optional: true：.env 沒填也能啟動（沒有 key 用 mock LLM、沒有 webhook 就不推播）
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: ANTHROPIC_API_KEY, optional: true }
+            - name: DISCORD_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: DISCORD_WEBHOOK_URL, optional: true }
+          # readiness：連得到 MongoDB 才接流量；失敗時只是暫時不送流量進來，不會重啟
+          readinessProbe:
+            httpGet: { path: /ready, port: 8000 }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # liveness：行程卡死（連 /health 都不回）才重啟。
+          # initialDelaySeconds：啟動時要載入 pandas、statsmodels，給它時間，不然還沒起來就被判死
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { memory: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: aiops
+spec:
+  selector:
+    app: api
+  ports:
+    - port: 8000
