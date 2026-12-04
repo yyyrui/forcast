@@ -28,6 +28,13 @@ class DetectionRequest(BaseModel):
     threshold: float = Field(default=4.0, ge=2.0, le=20.0, description="robust z-score 門檻，越大越嚴格")
 
 
+class PrometheusDetectionRequest(BaseModel):
+    metric: Literal["demo_app_error_rate", "demo_app_latency_p95_ms"] = Field(
+        default="demo_app_error_rate", description="要偵測的即時指標（定義在 services/prometheus.py）"
+    )
+    threshold: float = Field(default=4.0, ge=2.0, le=20.0, description="robust z-score 門檻，越大越嚴格")
+
+
 class SeriesPoint(BaseModel):
     timestamp: datetime
     value: float

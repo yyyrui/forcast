@@ -12,6 +12,8 @@ import dataclasses
 
 import fakeredis
 import mongomock
+import numpy as np
+import pandas as pd
 import pytest
 import redis
 from fastapi.testclient import TestClient
@@ -25,6 +27,8 @@ from app.investigation import Investigator, get_investigator
 from app.main import app
 from app.rag.retriever import RunbookRetriever
 from app.routers import datasets
+from app.routers.detections import get_live_metrics
+from app.services import prometheus
 
 CSV_HEADER = "timestamp,value\n"
 
@@ -298,3 +302,62 @@ def test_run_marks_failed_when_llm_errors(client, db, cache):
 def test_run_skips_missing_incident(db, cache):
     Investigator(db, cache, None, "x").run("nope")
     assert db[INCIDENTS].count_documents({}) == 0
+
+
+# ---------- 即時指標（Prometheus） ----------
+
+
+def error_rate_until(minutes: int, bad_from: int = 300) -> pd.DataFrame:
+    """每 30 秒一點的錯誤率，第 bad_from 個點之後部署壞版本（30%）。minutes 控制資料到哪裡為止。"""
+    n = minutes * 2
+    values = np.zeros(n)
+    values[bad_from:] = 0.3
+    ts = pd.date_range("2026-12-04 00:00", periods=n, freq="30s")
+    return pd.DataFrame({"timestamp": ts, "value": values})
+
+
+def use_live_metrics(df_by_call: list[pd.DataFrame]):
+    """每呼叫一次就回傳下一份資料，模擬 CronJob 每 5 分鐘查一次、資料一直往後長。"""
+    calls = iter(df_by_call)
+    app.dependency_overrides[get_live_metrics] = lambda: lambda metric: next(calls)
+
+
+def test_prometheus_not_configured_is_503(client):
+    app.dependency_overrides[get_live_metrics] = lambda: None
+    assert client.post("/detections/prometheus", json={}).status_code == 503
+
+
+def test_prometheus_detection_merges_repeated_runs(client, investigator, db):
+    # 第一次：壞版本剛部署 3 分鐘；第二次（5 分鐘後）：錯誤率一直很高，事件還在
+    use_live_metrics([error_rate_until(153), error_rate_until(158)])
+
+    first = client.post("/detections/prometheus", json={"metric": "demo_app_error_rate"}).json()
+    assert len(first["incidents"]) == 1
+    incident = first["incidents"][0]
+    assert incident["direction"] == "spike"
+    assert incident["start"].startswith("2026-12-04T02:30")
+    assert first["dataset_id"] == "prom-demo_app_error_rate"
+
+    second = client.post("/detections/prometheus", json={"metric": "demo_app_error_rate"}).json()
+    # 同一個事件：不會再建一個、不會再調查（也就不會再推播一次）
+    assert [i["incident_id"] for i in second["incidents"]] == [incident["incident_id"]]
+    assert len(investigator.runs) == 1
+    assert db[INCIDENTS].count_documents({}) == 1
+
+
+def test_prometheus_detection_ignores_recovery(client, investigator):
+    # 回滾後錯誤率從 30% 降回 0：「降回正常」不是事件
+    values = np.zeros(360)
+    values[:250] = 0.3
+    df = pd.DataFrame({"timestamp": pd.date_range("2026-12-04", periods=360, freq="30s"), "value": values})
+    use_live_metrics([df])
+    result = client.post("/detections/prometheus", json={}).json()
+    assert all(i["direction"] == "spike" for i in result["incidents"])
+
+
+def test_prometheus_error_is_502(client):
+    def broken(metric):
+        raise prometheus.PrometheusError("無法查詢 Prometheus：refused")
+
+    app.dependency_overrides[get_live_metrics] = lambda: broken
+    assert client.post("/detections/prometheus", json={}).status_code == 502

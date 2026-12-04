@@ -16,3 +16,5 @@ data:
   RAG_ENABLED: "true" # ConfigMap 的值一定是字串，true 要加引號
   # Discord 通知裡「查看報告」的連結開頭：kind 把前端開在主機的 30080
   PUBLIC_BASE_URL: http://localhost:30080
+  # 偵測即時指標時查詢的 Prometheus（見 k8s/prometheus.yaml）
+  PROMETHEUS_URL: http://prometheus:9090
