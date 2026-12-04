@@ -81,6 +81,7 @@ class RelatedDeployment(BaseModel):
     author: str | None = None
     description: str = ""
     minutes_after_deploy: float = Field(description="部署後幾分鐘開始異常")
+    revision: int | None = Field(default=None, description="K8s 的 revision；只有讀 K8s 部署紀錄時才有，回滾用")
 
 
 class IncidentSummary(BaseModel):
@@ -101,9 +102,17 @@ class IncidentSummary(BaseModel):
     related_deployment: RelatedDeployment | None = None
 
 
+class Rollback(BaseModel):
+    from_revision: int
+    to_revision: int
+    note: str
+    at: datetime
+
+
 class IncidentOut(IncidentSummary):
     report: Report | None = None
     error: str | None = None
+    rollback: Rollback | None = Field(default=None, description="按過「回滾」才有")
 
 
 class DetectionOut(BaseModel):

@@ -16,6 +16,8 @@ spec:
       labels:
         app: api
     spec:
+      # 用 aiops-api 這個身分連 K8s API（讀部署紀錄、回滾 demo-app），權限見 k8s/rbac.yaml
+      serviceAccountName: aiops-api
       # 收到停止訊號後最多等 60 秒，讓背景還沒做完的調查做完
       terminationGracePeriodSeconds: 60
       containers:
@@ -30,6 +32,10 @@ spec:
             - configMapRef:
                 name: aiops-config
           env:
+            # downward API：把 Pod 自己所在的 namespace 傳進去，YAML 搬到別的 namespace 也不用改
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef: { fieldPath: metadata.namespace }
             - name: MONGO_USER
               valueFrom:
                 secretKeyRef: { name: aiops-secrets, key: MONGO_USER }

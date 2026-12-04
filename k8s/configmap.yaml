@@ -18,3 +18,5 @@ data:
   PUBLIC_BASE_URL: http://localhost:30080
   # 偵測即時指標時查詢的 Prometheus（見 k8s/prometheus.yaml）
   PROMETHEUS_URL: http://prometheus:9090
+  # 部署紀錄讀這個 Deployment 的版本歷史，回滾也只回滾它
+  K8S_TARGET_DEPLOYMENT: demo-app
